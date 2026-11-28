@@ -255,3 +255,56 @@ def test_stopped_board_remains_observable_before_first_state():
 ])
 def test_reject_invalid_diagnostic_records(packet):
     assert serial_interface.decode_board_diagnostics(packet) is None
+
+
+def test_implausible_state_frame_is_rejected_and_requests_resync():
+    bridge = make_bridge()
+    assert bridge.parse_packet(STATE_SAMPLE) is not None
+    for drop in (1, 2, 3, 5, 7):
+        stream = (STATE_SAMPLE * 3)[drop:drop + 32]
+        values = bridge.parse_packet(stream)
+        if values is not None:
+            assert max(abs(values[4]), abs(values[5])) <= 4 * 3.1416
+    garbage = struct.pack('<8f', 0, 0, 0, 0, 2.2e23, 0.5, 0, 0)
+    bridge.resync_needed = False
+    assert bridge.parse_packet(garbage) is None
+    assert bridge.resync_needed
+
+
+def test_rx_realigns_after_an_implausible_frame(monkeypatch):
+    monkeypatch.setattr(serial_interface.rclpy, 'ok', lambda: True)
+    bridge = make_bridge()
+    bridge.pending_request = b'R'
+    garbage = struct.pack('<8f', 0, 0, 0, 0, 2.2e23, 0.5, 0, 0)
+    chunks = deque([garbage + STATE_SAMPLE[:9]])
+    flushed = []
+
+    class FakeSerial:
+        @property
+        def in_waiting(self):
+            return len(chunks[0]) if chunks else 0
+
+        def read(self, count):
+            if not chunks:
+                bridge.stop_event.set()
+                return b''
+            return chunks.popleft()
+
+        def reset_input_buffer(self):
+            flushed.append(True)
+
+    bridge.ser = FakeSerial()
+    bridge.rx_loop()
+    assert flushed and bridge.last_state is None
+
+
+def test_stopped_board_drops_the_last_target():
+    bridge = make_bridge()
+    bridge.ser = Mock()
+    bridge.listener_callback(SimpleNamespace(xdes=0.0, ydes=0.0, q1des=1.0, q2des=1.0))
+    assert bridge.command_received
+    bridge.last_board_diagnostic = {'running': False}
+    bridge.next_diagnostic_time = 0.0
+    bridge.tx_and_publish()
+    assert not bridge.command_received
+    assert bridge.ser.write.call_args[0][0] == b'D'

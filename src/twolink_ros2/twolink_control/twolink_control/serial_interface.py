@@ -102,6 +102,10 @@ class SerialSubscriber(Node):
         self.timer = self.create_timer(pub_period, self.tx_and_publish)
         self.last_tx_time = 0.0
         command_rate = float(self.declare_parameter('command_rate', 0.0).value)
+        if command_rate > 20.0 and baudrate <= 9600:
+            self.get_logger().warning(
+                f'command_rate {command_rate:.0f} Hz does not fit in {baudrate} baud; using 20 Hz.')
+            command_rate = 20.0
         if command_rate > 1.0 / pub_period:
             self.command_timer = self.create_timer(1.0 / command_rate, self.tx_command_only)
         self.diagnostic_timer = self.create_timer(2.0, self.report_serial_status)
@@ -201,6 +205,9 @@ class SerialSubscriber(Node):
         # even if it arrives while an R response is expected.
         if values[0] == 12345.0 or not all(math.isfinite(value) for value in values):
             return None
+        if max(abs(values[4]), abs(values[5])) > 4 * math.pi or max(abs(values[6]), abs(values[7])) > 100.0:
+            self.resync_needed = True
+            return None
         return values
 
     def handle_response(self, packet):
@@ -258,6 +265,12 @@ class SerialSubscriber(Node):
                     del buf[:32]
 
                     self.handle_response(packet)
+                    if getattr(self, 'resync_needed', False):
+                        self.resync_needed = False
+                        buf.clear()
+                        self.ser.reset_input_buffer()
+                        self.get_logger().warning(
+                            'Implausible state frame: serial stream realigned (frame dropped).')
 
             except Exception as e:
                 if self.stop_event.is_set():
@@ -279,6 +292,10 @@ class SerialSubscriber(Node):
                 if self.board_diagnostics and (board_stopped or now >= self.next_diagnostic_time):
                     request = b'D'
                     self.next_diagnostic_time = now + 2.0
+                if board_stopped and self.command_received:
+                    self.command_received = False
+                    self.get_logger().warning(
+                        'Board is stopped: the last joint target was dropped; a new /des_value is needed.')
                 self.pending_request = request
                 self.pending_request_time = now
             elif now - self.pending_request_time >= 0.5:

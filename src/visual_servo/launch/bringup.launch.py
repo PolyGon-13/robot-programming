@@ -49,11 +49,17 @@ def generate_launch_description():
                               description='Output folder of the rosbag'),
         DeclareLaunchArgument('command_rate', default_value='0.0',
                               description='Extra joint-command rate to the robot in Hz (0 = stock 10 Hz; try 20)'),
+        DeclareLaunchArgument('color_profile', default_value='848,480,30',
+                              description='RealSense colour stream width,height,fps (848 wide = full horizontal view)'),
+        DeclareLaunchArgument('marker_id', default_value='-1',
+                              description='ArUco id to follow (-1 = the only marker in view)'),
         Node(package='twolink_control', executable='serial_node', output='screen',
              parameters=[{'command_rate': ParameterValue(LaunchConfiguration('command_rate'), value_type=float)}]),
         IncludeLaunchDescription(PythonLaunchDescriptionSource(
-            PathJoinSubstitution([FindPackageShare('realsense2_camera'), 'launch', 'rs_launch.py']))),
-        Node(package='marker_detection', executable='detection_realsense', output='screen'),
+            PathJoinSubstitution([FindPackageShare('realsense2_camera'), 'launch', 'rs_launch.py'])),
+            launch_arguments={'rgb_camera.color_profile': LaunchConfiguration('color_profile')}.items()),
+        Node(package='marker_detection', executable='detection_realsense', output='screen',
+             parameters=[{'marker_id': ParameterValue(LaunchConfiguration('marker_id'), value_type=int)}]),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
                 PathJoinSubstitution([FindPackageShare('twolink_gazebo'), 'launch', 'gazebo.launch.py'])),

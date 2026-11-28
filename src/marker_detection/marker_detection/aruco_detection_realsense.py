@@ -23,6 +23,7 @@ class ArucoDetectorNode_Realsense(Node):
         self.aruco_params = cv2.aruco.DetectorParameters_create() # 마커 검출 세부 설정 (기본값)
         self.aruco_params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.marker_length = 0.06 # 마커 한 변 길이 (m)
+        self.marker_id = int(self.declare_parameter('marker_id', -1).value)
 
         # Subscriber
         self.image_sub = self.create_subscription(Image, '/camera/camera/color/image_raw', self.image_callback, 10)
@@ -59,6 +60,17 @@ class ArucoDetectorNode_Realsense(Node):
             self.aruco_dict,
             parameters=self.aruco_params
         )
+
+        if ids is not None and len(ids) > 0:
+            keep = [i for i in range(len(ids)) if self.marker_id < 0 or int(ids[i][0]) == self.marker_id]
+            if len(keep) != 1:
+                if len(keep) > 1:
+                    self.get_logger().warning(
+                        f'{len(keep)} markers in view: no pose published (set marker_id to follow one).',
+                        throttle_duration_sec=1.0)
+                corners, ids = None, None
+            else:
+                corners, ids = [corners[keep[0]]], ids[keep]
 
         if ids is not None and len(ids) > 0: # 마커 검출에 성공했다면?
             # 마커 3차원 위치 추정
@@ -115,7 +127,7 @@ class ArucoDetectorNode_Realsense(Node):
                 R = Rotation.from_rotvec(rvec.flatten())
                 quaternion = R.as_quat() # xyzw
 
-                if success:
+                if success and np.all(np.isfinite(tvec)) and np.all(np.isfinite(quaternion)):
                     return rvec, tvec, quaternion
 
 def main(args=None):
