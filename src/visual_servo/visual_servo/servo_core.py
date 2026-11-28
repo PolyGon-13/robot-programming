@@ -13,6 +13,16 @@ A_MAX = 15.0
 OMEGA = 14.0
 LAG_TAU = 0.15
 LEAD_MAX = 0.3
+V_OUT_MAX = 3.5
+FOLLOW_DELAY = 0.4
+FOLLOW_LIMIT = 0.8
+FOLLOW_TIME = 1.0
+STALL_LIMIT = 0.25
+STALL_MOTION = 0.02
+STALL_TIME = 1.5
+STATE_JUMP_MAX = 0.5
+START_MARGIN = 0.05
+BRANCH_LIMIT_MARGIN = 0.02
 LEAD_TIME = 0.25
 COAST_TIME = 1.0
 COAST_TAU = 0.4
@@ -59,6 +69,8 @@ def transform(xyz=(0.0, 0.0, 0.0), rpy=(0.0, 0.0, 0.0)):
 
 def quat_to_matrix(x, y, z, w):
     n = math.sqrt(x * x + y * y + z * z + w * w)
+    if not (math.isfinite(n) and n > 1e-9):
+        return None
     x, y, z, w = x / n, y / n, z / n, w / n
     return np.array([
         [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
@@ -66,11 +78,12 @@ def quat_to_matrix(x, y, z, w):
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
-def mount_transform(cam_center_y=CAM_CENTER_Y, cam_bottom_z=CAM_BOTTOM_Z):
+def mount_transform(cam_center_y=CAM_CENTER_Y, cam_bottom_z=CAM_BOTTOM_Z, cam_back_x=CAM_BACK_X,
+                    cam_yaw=0.0, cam_pitch=0.0, cam_roll=0.0):
     camera_link = transform((
-        CAM_BACK_X + CAM_DEPTH - CAM_ORIGIN_BEHIND_FRONT,
+        cam_back_x + CAM_DEPTH - CAM_ORIGIN_BEHIND_FRONT,
         cam_center_y + CAM_ORIGIN_FROM_CENTER_Y,
-        cam_bottom_z + CAM_HEIGHT / 2))
+        cam_bottom_z + CAM_HEIGHT / 2), (cam_roll, cam_pitch, cam_yaw))
     color = transform(COLOR_XYZ, COLOR_RPY)
     optical = transform(rpy=(-math.pi / 2, 0.0, -math.pi / 2))
     return camera_link @ color @ optical
@@ -155,8 +168,9 @@ def marker_errors(p_cam, quat_cam=None, d_goal=D_GOAL):
     e_d = z - d_goal
     e_psi = float('nan')
     if quat_cam is not None:
-        n = quat_to_matrix(*quat_cam)[:, 2]
-        e_psi = math.atan2(n[0], -n[2])
+        r = quat_to_matrix(*quat_cam)
+        if r is not None:
+            e_psi = math.atan2(r[0, 2], -r[2, 2])
     return e_theta, e_d, e_psi
 
 
@@ -178,6 +192,8 @@ class MarkerTracker:
 
     def update(self, m_xy, t, view_dir=None):
         m_xy = np.asarray(m_xy, dtype=float)
+        if not (np.all(np.isfinite(m_xy)) and math.isfinite(t)):
+            return
         if self.p is None or t - self.t > self.reset_gap:
             self.p, self.v, self.t = m_xy.copy(), np.zeros(2), t
             return
@@ -190,9 +206,9 @@ class MarkerTracker:
             self.p = self.p + self.v * dt
         r = m_xy - self.p
         parts = [(r, self.tau)]
-        if view_dir is not None:
+        if view_dir is not None and np.all(np.isfinite(view_dir)) and np.linalg.norm(view_dir) > 1e-6:
             u = np.asarray(view_dir, dtype=float)
-            u = u / max(np.linalg.norm(u), 1e-9)
+            u = u / np.linalg.norm(u)
             along = float(r @ u) * u
             parts = [(r - along, self.tau), (along, self.range_tau)]
         for part, tau in parts:
@@ -212,12 +228,68 @@ class MarkerTracker:
         return self.p + self.v * self.coast_tau * (1 - math.exp(-dt / self.coast_tau))
 
 
+class FollowWatchdog:
+    def __init__(self, delay=FOLLOW_DELAY, limit=FOLLOW_LIMIT, hold=FOLLOW_TIME,
+                 stall_limit=STALL_LIMIT, stall_motion=STALL_MOTION, stall_time=STALL_TIME):
+        self.delay = delay
+        self.limit = limit
+        self.hold = hold
+        self.stall_limit = stall_limit
+        self.stall_motion = stall_motion
+        self.stall_time = stall_time
+        self.reset()
+
+    def reset(self):
+        self.history = []
+        self.bad_since = None
+        self.stall_since = None
+        self.stall_q = None
+        self.reason = None
+
+    def update(self, t, q_ref, q_meas):
+        q_meas = np.asarray(q_meas, dtype=float)
+        self.history.append((t, np.array(q_ref, dtype=float)))
+        while len(self.history) > 1 and self.history[1][0] <= t - self.delay:
+            self.history.pop(0)
+        error = np.abs(q_meas - self.history[0][1])
+        if not float(np.max(error)) <= self.limit:
+            if self.bad_since is None:
+                self.bad_since = t
+            if t - self.bad_since >= self.hold:
+                self.reason = f'error > {self.limit} rad for {self.hold} s'
+                return True
+        else:
+            self.bad_since = None
+        if float(np.max(error)) > self.stall_limit:
+            if self.stall_since is None:
+                self.stall_since, self.stall_q = t, q_meas.copy()
+            elif np.any((error > self.stall_limit) & (np.abs(q_meas - self.stall_q) > self.stall_motion)):
+                self.stall_since, self.stall_q = t, q_meas.copy()
+            elif t - self.stall_since >= self.stall_time:
+                self.reason = (f'error > {self.stall_limit} rad and no motion for {self.stall_time} s')
+                return True
+        else:
+            self.stall_since = None
+        return False
+
+
+def state_fault(q, q_prev=None, q_min=Q_MIN, q_max=Q_MAX, margin=START_MARGIN, jump=STATE_JUMP_MAX):
+    q = np.asarray(q, dtype=float)
+    if not np.all(np.isfinite(q)):
+        return 'not finite'
+    if np.any(q < np.asarray(q_min) - margin) or np.any(q > np.asarray(q_max) + margin):
+        return 'outside the joint limits'
+    if q_prev is not None and np.max(np.abs(q - np.asarray(q_prev, dtype=float))) > jump:
+        return f'jumped by more than {jump} rad between two samples'
+    return None
+
+
 class VisualServo:
     CONTROL_RATE = 30.0
 
     def __init__(self, d_goal=D_GOAL, v_max=V_MAX, a_max=A_MAX, omega=OMEGA, lag_tau=LAG_TAU,
                  lead_time=LEAD_TIME, coast_time=COAST_TIME, deadband=DEADBAND,
-                 q_min=Q_MIN, q_max=Q_MAX, mount=None):
+                 q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX):
         self.d_goal = d_goal
         self.v_max = v_max
         self.a_max = a_max
@@ -226,19 +298,27 @@ class VisualServo:
         self.lead_time = lead_time
         self.coast_time = coast_time
         self.deadband = deadband
+        self.v_out_max = v_out_max
         self.q_min = np.asarray(q_min, dtype=float)
         self.q_max = np.asarray(q_max, dtype=float)
         self.mount = mount_transform() if mount is None else np.asarray(mount, dtype=float)
         self.l2, self.alpha = virtual_link(self.mount, d_goal)
         self.cam_z = float(link2_transform((0.0, 0.0))[2, 3] + self.mount[2, 3])
+        if (self.q_max[1] > math.pi - self.alpha - BRANCH_LIMIT_MARGIN
+                or self.q_min[1] < -math.pi - self.alpha + BRANCH_LIMIT_MARGIN):
+            raise ValueError('joint 2 limits reach the folded elbow crossing; keep them inside '
+                             f'[{-math.pi - self.alpha + BRANCH_LIMIT_MARGIN:.3f}, '
+                             f'{math.pi - self.alpha - BRANCH_LIMIT_MARGIN:.3f}] rad')
         self.tracker = MarkerTracker()
         self.q_cmd = None
+        self.q_out = None
         self.qd = np.zeros(2)
         self.branch = 1.0
         self.t = 0.0
 
     def reset(self, q):
         self.q_cmd = np.clip(np.asarray(q, dtype=float), self.q_min, self.q_max)
+        self.q_out = self.q_cmd.copy()
         self.qd = np.zeros(2)
         self.branch = 1.0 if math.sin(self.q_cmd[1] + self.alpha) >= 0 else -1.0
         self.tracker.reset()
@@ -312,8 +392,9 @@ class VisualServo:
             v = self.qd[j] + a * dt
             v = min(self.v_max, max(-self.v_max, v))
             brake = math.sqrt(2 * self.a_max * abs(e))
-            if e != 0.0 and v * math.copysign(1.0, e) > brake:
-                v = math.copysign(brake, e)
+            sign = math.copysign(1.0, e)
+            if e != 0.0 and v * sign > brake:
+                v = sign * max(brake, self.qd[j] * sign - self.a_max * dt)
             q = self.q_cmd[j] + v * dt
             if q <= self.q_min[j] or q >= self.q_max[j]:
                 q = min(self.q_max[j], max(self.q_min[j], q))
@@ -325,8 +406,17 @@ class VisualServo:
 
     def step(self, p_cam, q_meas, quat_cam=None, dt=0.1):
         q_meas = np.asarray(q_meas, dtype=float)
+        q_ok = bool(np.all(np.isfinite(q_meas)))
         if self.q_cmd is None:
+            if not q_ok:
+                raise ValueError('first joint measurement is not finite')
             self.reset(q_meas)
+        if p_cam is not None:
+            p_cam = np.asarray(p_cam, dtype=float)
+            if not (q_ok and p_cam.shape == (3,) and np.all(np.isfinite(p_cam))):
+                p_cam = None
+        if quat_cam is not None and not np.all(np.isfinite(np.asarray(quat_cam, dtype=float))):
+            quat_cam = None
         self.t += dt
         info = {'held': True, 'mode': 'hold', 'seen': p_cam is not None, 'lost': True, 'reachable': None,
                 'inside_limits': None, 'q_ik': None, 'marker_base': None, 'target': None, 'd_target': float('nan'),
@@ -337,7 +427,9 @@ class VisualServo:
                 m = self.marker_in_base(p_cam, q_meas)
                 info['marker_base'] = m
                 cam = camera_transform(q_meas, self.mount)[:2, 3]
-                self.tracker.update(m[:2], self.t, m[:2] - cam)
+                fresh = self.tracker.p is not None and self.tracker.age(self.t) <= self.tracker.reset_gap
+                ref = self.tracker.predict(self.t, 0.0) if fresh else m[:2]
+                self.tracker.update(m[:2], self.t, ref - cam)
         q_target = None
         if self.tracker.p is not None:
             age = self.tracker.age(self.t)
@@ -347,6 +439,8 @@ class VisualServo:
                 target = self.tracker.predict(self.tracker.t + self.coast_time, 0.0)
             info['target'] = target
             q_target, mode, reachable, d_target = self.joint_target(target)
+            if q_target is not None and not np.all(np.isfinite(q_target)):
+                q_target, mode = None, 'hold'
             if q_target is not None:
                 inside = bool(np.all(q_target >= self.q_min) and np.all(q_target <= self.q_max))
                 q_target = np.clip(q_target, self.q_min, self.q_max)
@@ -357,6 +451,9 @@ class VisualServo:
         q_out = np.clip(self.q_cmd + lead, self.q_min, self.q_max)
         if self.branch * math.sin(q_out[1] + self.alpha) < 0.02 and abs(q_out[1] + self.alpha) < 1.0:
             q_out[1] = self.q_cmd[1]
+        step_max = self.v_out_max * dt
+        q_out = np.clip(self.q_out + np.clip(q_out - self.q_out, -step_max, step_max), self.q_min, self.q_max)
+        self.q_out = q_out.copy()
         info['q_ref'] = self.q_cmd.copy()
         return q_out, info
 

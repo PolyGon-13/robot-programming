@@ -15,7 +15,7 @@ class HomeNode(Node):
         super().__init__('home')
         p = self.declare_parameters('', [
             ('home', [0.0, math.pi / 2]), ('max_vel', 0.5), ('rate', 20.0), ('start_delay', 2.0),
-            ('tolerance', 0.02), ('settle_timeout', 4.0), ('state_timeout', 5.0), ('max_error', 0.4)])
+            ('tolerance', 0.02), ('settle_timeout', 4.0), ('state_timeout', 5.0), ('max_error', 0.6)])
         self.v = {x.name: x.value for x in p}
         self.state = None
         self.state_time = None
@@ -51,6 +51,10 @@ class HomeNode(Node):
         if self.count_publishers('des_value') > 1:
             log.error('Another node publishes /des_value (keyboard?). Not homing.')
             return 1
+        reason = sc.state_fault(self.state)
+        if reason is not None:
+            log.error(f'/robot_state ({self.state[0]:.3g}, {self.state[1]:.3g}) is {reason}. Not homing.')
+            return 1
         start = self.state.copy()
         delta = home - start
         if np.max(np.abs(delta)) < self.v['tolerance']:
@@ -67,6 +71,12 @@ class HomeNode(Node):
             target = start + delta * (3 * s * s - 2 * s * s * s)
             if not self.state_ok():
                 log.error('/robot_state stopped during homing: stopping here.')
+                return 1
+            if self.count_publishers('des_value') > 1:
+                log.error('Another node started publishing /des_value: homing stopped.')
+                return 1
+            if sc.state_fault(self.state) is not None:
+                log.error('/robot_state is not plausible: homing stopped.')
                 return 1
             if np.max(np.abs(self.state - target)) > self.v['max_error']:
                 self.publish(self.state)

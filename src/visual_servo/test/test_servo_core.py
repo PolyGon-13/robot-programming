@@ -247,3 +247,131 @@ def test_never_holds_a_visible_marker_in_front():
             continue
         _, info = servo.step(p_cam, q)
         assert not info['held'], (q, p_cam)
+
+
+Q_HOME = np.array([0.0, math.pi / 2])
+P_GOAL = np.array([0.0, 0.0, sc.D_GOAL])
+DT = 1.0 / 30.0
+
+
+@pytest.mark.parametrize('bad', [
+    (float('nan'), 0.0, 0.2), (0.0, float('nan'), 0.2), (0.0, 0.0, float('nan')),
+    (0.0, 0.0, float('inf')), (float('inf'), 0.0, 0.2)])
+def test_non_finite_marker_is_ignored(bad):
+    servo = sc.VisualServo()
+    servo.reset(Q_HOME)
+    for _ in range(5):
+        servo.step(P_GOAL, Q_HOME, dt=DT)
+    servo.step(np.array(bad), Q_HOME, dt=DT)
+    for _ in range(90):
+        q_out, info = servo.step(P_GOAL, Q_HOME, dt=DT)
+    assert np.all(np.isfinite(servo.tracker.p))
+    assert np.all(np.isfinite(q_out))
+    assert np.max(np.abs(q_out - Q_HOME)) < 0.02
+
+
+def test_non_finite_joint_state_does_not_enter_the_tracker():
+    servo = sc.VisualServo()
+    servo.reset(Q_HOME)
+    for _ in range(5):
+        servo.step(P_GOAL, Q_HOME, dt=DT)
+    q_out, _ = servo.step(P_GOAL, np.array([float('nan'), 1.0]), dt=DT)
+    assert np.all(np.isfinite(servo.tracker.p)) and np.all(np.isfinite(q_out))
+
+
+@pytest.mark.parametrize('quat', [(0.0, 0.0, 0.0, 0.0), (float('nan'), 0.0, 0.0, 1.0)])
+def test_bad_quaternion_does_not_crash(quat):
+    servo = sc.VisualServo()
+    servo.reset(Q_HOME)
+    q_out, info = servo.step(P_GOAL, Q_HOME, quat_cam=quat, dt=DT)
+    assert math.isnan(info['e_psi']) and np.all(np.isfinite(q_out))
+    assert sc.quat_to_matrix(0.0, 0.0, 0.0, 0.0) is None
+
+
+def published_steps(poses, q0=Q_HOME):
+    servo = sc.VisualServo()
+    servo.reset(q0)
+    prev, steps, ref_acc, v_prev = np.array(q0, dtype=float), [], [], np.zeros(2)
+    for p in poses:
+        q_out, info = servo.step(p, q0, dt=DT)
+        steps.append(np.max(np.abs(q_out - prev)))
+        ref_acc.append(np.max(np.abs(servo.qd - v_prev)) / DT)
+        prev, v_prev = q_out.copy(), servo.qd.copy()
+    return servo, max(steps), max(ref_acc)
+
+
+def test_published_command_is_rate_limited():
+    rng = np.random.default_rng(0)
+    cases = [[np.array([0.25, 0.0, 0.30])] * 90,
+             [np.array([0.1 * (-1) ** i, 0.0, 0.25]) for i in range(120)],
+             [P_GOAL] * 10 + [np.array([0.25, 0.0, 0.2])] + [P_GOAL] * 60,
+             [np.array([rng.uniform(-0.3, 0.3), 0.0, rng.uniform(0.04, 1.0)]) if rng.random() > 0.1 else None
+              for _ in range(600)]]
+    for poses in cases:
+        servo, step, _ = published_steps(poses)
+        assert step <= sc.V_OUT_MAX * DT + 1e-9
+
+
+def test_reference_acceleration_holds_when_the_target_jumps():
+    for poses in ([np.array([0.1 * (-1) ** i, 0.0, 0.25]) for i in range(120)],
+                  [np.array([0.3, 0.0, 0.3])] * 15 + [P_GOAL] * 60):
+        _, _, acc = published_steps(poses)
+        assert acc <= sc.A_MAX * 1.05
+
+
+def tracker_bias(half_width):
+    servo = sc.VisualServo()
+    a, b = np.array([-half_width, 0.0, 0.2]), np.array([half_width, 0.0, 0.2])
+    mean = 0.5 * (servo.marker_in_base(a, Q_HOME) + servo.marker_in_base(b, Q_HOME))[:2]
+    tracker, cam = sc.MarkerTracker(), sc.camera_transform(Q_HOME, servo.mount)[:2, 3]
+    ps = []
+    for i in range(300):
+        m = servo.marker_in_base(a if i % 2 else b, Q_HOME)[:2]
+        ref = tracker.p if tracker.p is not None else m
+        tracker.update(m, i * DT, ref - cam)
+        ps.append(tracker.p.copy())
+    return float(np.linalg.norm(np.mean(ps[100:], axis=0) - mean))
+
+
+def test_lateral_jitter_does_not_bias_the_tracker_range():
+    assert tracker_bias(0.005) < 0.001
+    assert tracker_bias(0.05) < 0.05
+
+
+def test_follow_watchdog():
+    dog = sc.FollowWatchdog(delay=0.4, limit=0.8, hold=1.0)
+    t, tripped = 0.0, False
+    for i in range(150):
+        t = i * DT
+        q_ref = np.array([min(2.5 * t, 2.0), 0.0])
+        q_meas = np.array([min(2.5 * max(0.0, t - 0.6), 2.0), 0.0])
+        tripped = tripped or dog.update(t, q_ref, q_meas)
+    assert not tripped
+    dog.reset()
+    times = [i * DT for i in range(150) if dog.update(i * DT, [0.2 * i * DT + 1.0, 0.0], [0.0, 0.0])]
+    assert times and 0.9 < times[0] < 1.2
+    dog.reset()
+    assert any(dog.update(i * DT, [0.0, 0.0], [float('nan'), 0.0]) for i in range(60))
+    dog.reset()
+    times = [i * DT for i in range(150) if dog.update(i * DT, [0.4, 0.0], [0.0, 0.0])]
+    assert times and 1.4 < times[0] < 1.8
+    dog.reset()
+    assert not any(dog.update(i * DT, [0.4 + 0.3 * i * DT, 0.0], [0.3 * i * DT, 0.0]) for i in range(150))
+    dog.reset()
+    assert not any(dog.update(i * DT, [0.15, 0.1], [0.0, 0.0]) for i in range(150))
+
+
+def test_state_fault():
+    assert sc.state_fault([0.0, 1.5]) is None
+    assert sc.state_fault([3.04, 0.0]) is None
+    assert sc.state_fault([3.2, 0.0]) is not None
+    assert sc.state_fault([2.2e23, 0.0]) is not None
+    assert sc.state_fault([float('nan'), 0.0]) is not None
+    assert sc.state_fault([0.0, 1.0], [0.0, 0.4]) is not None
+    assert sc.state_fault([0.0, 0.5], [0.0, 0.4]) is None
+
+
+def test_joint2_limit_must_stay_off_the_folded_crossing():
+    with pytest.raises(ValueError):
+        sc.VisualServo(q_max=[3.0, math.pi])
+    sc.VisualServo(q_max=[3.0, 3.0])

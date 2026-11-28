@@ -4,6 +4,7 @@ import time
 
 import numpy as np
 import rclpy
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Pose
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray
@@ -22,15 +23,18 @@ class ServoNode(Node):
             ('lag_tau', sc.LAG_TAU), ('lead_time', sc.LEAD_TIME), ('coast_time', sc.COAST_TIME),
             ('deadband', sc.DEADBAND), ('track_tau', sc.TRACK_TAU), ('range_tau', sc.RANGE_TAU),
             ('q_min', list(sc.Q_MIN)), ('q_max', list(sc.Q_MAX)),
-            ('cam_center_y', sc.CAM_CENTER_Y), ('cam_bottom_z', sc.CAM_BOTTOM_Z),
-            ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', 0.0),
+            ('cam_center_y', sc.CAM_CENTER_Y), ('cam_bottom_z', sc.CAM_BOTTOM_Z), ('cam_back_x', sc.CAM_BACK_X),
+            ('cam_yaw', 0.0), ('cam_pitch', 0.0), ('cam_roll', 0.0),
+            ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', 0.0), ('v_out_max', sc.V_OUT_MAX),
+            ('follow_delay', sc.FOLLOW_DELAY), ('follow_limit', sc.FOLLOW_LIMIT), ('follow_time', sc.FOLLOW_TIME),
             ('marker_topic', '/aruco_detector/pose')])
         v = {x.name: x.value for x in p}
         self.servo = sc.VisualServo(
             d_goal=v['d_goal'], v_max=v['v_max'], a_max=v['a_max'], omega=v['omega'], lag_tau=v['lag_tau'],
             lead_time=v['lead_time'], coast_time=v['coast_time'], deadband=v['deadband'],
-            q_min=v['q_min'], q_max=v['q_max'],
-            mount=sc.mount_transform(v['cam_center_y'], v['cam_bottom_z']))
+            q_min=v['q_min'], q_max=v['q_max'], v_out_max=v['v_out_max'],
+            mount=sc.mount_transform(v['cam_center_y'], v['cam_bottom_z'], v['cam_back_x'],
+                                     v['cam_yaw'], v['cam_pitch'], v['cam_roll']))
         self.servo.tracker.tau = v['track_tau']
         self.servo.tracker.range_tau = v['range_tau']
         self.ring = sc.reach_ring(self.servo.l2, self.servo.alpha, 1.0, self.servo.q_min, self.servo.q_max)
@@ -39,7 +43,10 @@ class ServoNode(Node):
         self.state_t = []
         self.state_q = []
         self.markers = []
+        self.watchdog = sc.FollowWatchdog(v['follow_delay'], v['follow_limit'], v['follow_time'])
         self.started = False
+        self.stale = False
+        self.fault = None
         self.last_mode = None
         self.last_lost = None
         self.cmd_pub = self.create_publisher(CMD, 'des_value', 10)
@@ -55,13 +62,24 @@ class ServoNode(Node):
 
     def on_state(self, msg):
         now = time.monotonic()
+        q = (msg.qpos1, msg.qpos2)
+        recent = self.state_q[-1] if self.state_t and now - self.state_t[-1] < 1.0 else None
+        reason = sc.state_fault(q, recent, self.servo.q_min, self.servo.q_max)
+        if reason is not None:
+            self.stop(f'/robot_state ({q[0]:.3g}, {q[1]:.3g}) is {reason}', hold=False)
+            return
         self.state_t.append(now)
-        self.state_q.append((msg.qpos1, msg.qpos2))
+        self.state_q.append(q)
         cutoff = bisect.bisect_left(self.state_t, now - 2.0)
         if cutoff:
             del self.state_t[:cutoff], self.state_q[:cutoff]
 
     def on_marker(self, msg):
+        values = (msg.position.x, msg.position.y, msg.position.z,
+                  msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w)
+        if not all(math.isfinite(x) for x in values):
+            self.get_logger().warning('Ignoring a marker pose that is not finite', throttle_duration_sec=2.0)
+            return
         self.markers.append((time.monotonic(),
                              (msg.position.x, msg.position.y, msg.position.z),
                              (msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w)))
@@ -76,35 +94,63 @@ class ServoNode(Node):
         w = (t - t0) / (t1 - t0) if t1 > t0 else 1.0
         return (1 - w) * np.array(self.state_q[i - 1]) + w * np.array(self.state_q[i])
 
+    def publish(self, q):
+        msg = CMD()
+        msg.q1des, msg.q2des = float(q[0]), float(q[1])
+        self.cmd_pub.publish(msg)
+
+    def stop(self, reason, hold=True):
+        if self.fault is not None:
+            return
+        self.fault = reason
+        if hold and self.started and self.state_q:
+            self.publish(self.state_q[-1])
+        self.get_logger().error(f'STOPPED: {reason}. No more commands; restart the node after checking the robot.')
+
     def on_timer(self):
-        if not self.state_t:
+        if self.fault is not None or not self.state_t:
             self.markers.clear()
             return
         now = time.monotonic()
         if now - self.state_t[-1] > 1.0:
             self.get_logger().warning('/robot_state stale for more than 1 s; not commanding', throttle_duration_sec=2.0)
             self.markers.clear()
+            if self.started:
+                self.started = False
+                self.stale = True
             return
         marker = self.markers[-1] if self.markers else None
         self.markers.clear()
-        if not self.started:
-            if marker is None:
-                return
-            if self.count_publishers('des_value') > 1:
+        if self.count_publishers('des_value') > 1:
+            if self.started:
+                self.stop('another node started publishing /des_value', hold=False)
+            else:
                 self.get_logger().error('Another node publishes /des_value (keyboard?). Not starting.',
                                         throttle_duration_sec=2.0)
+            return
+        if not self.started:
+            if self.stale:
+                self.stale = False
+                self.publish(self.state_q[-1])
+                self.get_logger().warning('/robot_state is back: holding the current pose until a marker is seen.')
+            if marker is None:
                 return
             self.servo.reset(np.array(self.state_q[-1]))
+            self.watchdog.reset()
             self.started = True
-            self.get_logger().info('First marker received: servo started.')
+            self.get_logger().info('Marker received: servo started.')
         if marker is not None:
             t_marker, p_cam, quat = marker
             q_cmd, info = self.servo.step(p_cam, self.q_at(t_marker - self.image_delay), quat, dt=self.dt)
         else:
             q_cmd, info = self.servo.step(None, np.array(self.state_q[-1]), dt=self.dt)
-        msg = CMD()
-        msg.q1des, msg.q2des = float(q_cmd[0]), float(q_cmd[1])
-        self.cmd_pub.publish(msg)
+        if not np.all(np.isfinite(q_cmd)):
+            self.stop('the controller produced a command that is not finite')
+            return
+        if self.watchdog.update(now, info['q_ref'], self.state_q[-1]):
+            self.stop(f'the robot does not follow the command ({self.watchdog.reason})')
+            return
+        self.publish(q_cmd)
         m = info['marker_base'] if info['marker_base'] is not None else [math.nan] * 3
         q_ik = info['q_ik'] if info['q_ik'] is not None else [math.nan] * 2
         target = info['target'] if info['target'] is not None else [math.nan] * 2
@@ -132,8 +178,12 @@ def main(args=None):
     node = ServoNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, ExternalShutdownException):
+        try:
+            if node.started and node.fault is None:
+                node.publish(node.servo.q_cmd)
+        except Exception:
+            pass
     node.destroy_node()
     if rclpy.ok():
         rclpy.shutdown()
