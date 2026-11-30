@@ -29,9 +29,16 @@ def make_bridge():
         pending_request=None, pending_request_time=0.0, board_diagnostics=True,
         next_diagnostic_time=float('inf'), last_board_diagnostic=None,
         last_board_diagnostic_time=None,
-        pub_robot_state=Mock(), get_logger=lambda: logger)
+        pub_robot_state=Mock(), pub_board_target=Mock(), pub_serial_stats=Mock(), pub_board=Mock(), diagnostic_period=2.0,
+        tx_commands=0, tx_queue_max=0, stats_time=0.0, stats_commands=0, stats_packets=0,
+        pub_period=0.1, command_timer=None, timer=None, max_state_rate=100.0, rtts=[], duplicates=0, resyncs=0,
+        publish_on_receive=False, command_rate=0.0, max_command_rate=20.0, last_tx_time=0.0, last_command_time=0.0,
+        create_timer=Mock(side_effect=lambda period, callback: ('timer', period)), destroy_timer=Mock(),
+        get_logger=lambda: logger)
     for name in ('build_packet', 'parse_packet', 'listener_callback',
-                 'rx_loop', 'handle_response', 'tx_and_publish', 'report_serial_status'):
+                 'rx_loop', 'handle_response', 'tx_and_publish', 'report_serial_status',
+                 'set_command_rate', 'on_parameters', 'note_command_sent', 'publish_serial_stats',
+                 'tx_command_only', 'set_state_rate', 'publish_state'):
         setattr(bridge, name, MethodType(
             getattr(serial_interface.SerialSubscriber, name), bridge))
     return bridge
@@ -160,6 +167,8 @@ def test_diagnostic_reply_is_not_published_as_joint_positions():
     assert bridge.last_board_diagnostic['mode'] == 'J'
     assert bridge.pending_request is None
     assert bridge.last_state is None
+    applied = bridge.pub_board_target.publish.call_args.args[0]
+    assert (applied.q1des, applied.q2des) == pytest.approx((3.199, -2.6409))
     assert bridge.rx_packets == 0
     bridge.ser = Mock()
     bridge.tx_and_publish()
@@ -308,3 +317,112 @@ def test_stopped_board_drops_the_last_target():
     bridge.tx_and_publish()
     assert not bridge.command_received
     assert bridge.ser.write.call_args[0][0] == b'D'
+
+
+def test_command_rate_timer_follows_the_parameter():
+    bridge = make_bridge()
+    assert bridge.set_command_rate(5.0) == 5.0 and bridge.command_timer is None
+    assert bridge.set_command_rate(20.0) == 20.0 and bridge.command_timer == ('timer', 0.05)
+    assert bridge.set_command_rate(50.0) == 20.0 and bridge.command_timer == ('timer', 0.05)
+    bridge.destroy_timer.assert_called()
+    assert bridge.set_command_rate(0.0) == 0.0 and bridge.command_timer is None
+
+
+def test_command_rate_parameter_respects_the_cap():
+    bridge = make_bridge()
+    bridge.max_command_rate = 100.0
+    ok = bridge.on_parameters([SimpleNamespace(name='command_rate', value=50.0)])
+    assert ok.successful and bridge.command_rate == 50.0
+    too_fast = bridge.on_parameters([SimpleNamespace(name='command_rate', value=500.0)])
+    assert not too_fast.successful and bridge.command_rate == 50.0
+    assert not bridge.on_parameters([SimpleNamespace(name='command_rate', value=-1.0)]).successful
+    assert not bridge.on_parameters([SimpleNamespace(name='max_command_rate', value=500.0)]).successful
+
+
+def test_sent_commands_are_counted_and_reported():
+    bridge = make_bridge()
+    bridge.ser = Mock(out_waiting=12)
+    bridge.listener_callback(SimpleNamespace(xdes=0.0, ydes=0.0, q1des=0.1, q2des=1.5))
+    bridge.set_command_rate(50.0)
+    bridge.max_command_rate = 50.0
+    bridge.set_command_rate(50.0)
+    bridge.last_command_time = 0.0
+    bridge.tx_command_only()
+    bridge.tx_command_only()
+    assert bridge.tx_commands == 1
+    bridge.last_command_time = 0.0
+    bridge.tx_command_only()
+    assert bridge.tx_commands == 2
+    data = bridge.pub_serial_stats.publish.call_args if bridge.pub_serial_stats.publish.called else None
+    assert data is None
+    bridge.publish_serial_stats()
+    msg = bridge.pub_serial_stats.publish.call_args.args[0]
+    assert msg.data[1] == 12.0 and msg.data[3] == 50.0 and msg.data[0] > 0
+    assert bridge.tx_queue_max == 0
+
+
+def test_main_timer_only_requests_state_while_the_command_timer_runs():
+    bridge = make_bridge()
+    bridge.ser = Mock(out_waiting=0)
+    bridge.listener_callback(SimpleNamespace(xdes=0.0, ydes=0.0, q1des=0.1, q2des=1.5))
+    bridge.next_diagnostic_time = float('inf')
+    bridge.tx_and_publish()
+    assert bridge.ser.write.call_args.args[0][:1] == b'J'
+    bridge.set_command_rate(20.0)
+    bridge.pending_request = None
+    bridge.tx_and_publish()
+    assert bridge.ser.write.call_args.args[0] == b'R'
+
+
+def test_state_rate_parameter_recreates_the_request_timer():
+    bridge = make_bridge()
+    bridge.command_rate = 50.0
+    bridge.max_command_rate = 50.0
+    assert bridge.on_parameters([SimpleNamespace(name='state_rate', value=25.0)]).successful
+    assert bridge.timer == ('timer', 0.04) and bridge.command_timer == ('timer', 0.02)
+    assert bridge.on_parameters([SimpleNamespace(name='state_rate', value=50.0)]).successful
+    assert bridge.timer == ('timer', 0.02) and bridge.command_timer is None
+    assert not bridge.on_parameters([SimpleNamespace(name='state_rate', value=500.0)]).successful
+    assert not bridge.on_parameters([SimpleNamespace(name='state_rate', value=0.0)]).successful
+
+
+def test_publish_on_receive_sends_the_state_at_once():
+    bridge = make_bridge()
+    bridge.pending_request = b'R'
+    bridge.pending_request_time = 0.0
+    bridge.handle_response(STATE_SAMPLE)
+    bridge.pub_robot_state.publish.assert_not_called()
+    assert len(bridge.rtts) == 1
+    bridge.publish_on_receive = True
+    bridge.pending_request = b'R'
+    bridge.handle_response(STATE_SAMPLE)
+    bridge.pub_robot_state.publish.assert_called_once()
+    assert bridge.duplicates == 1
+    bridge.ser = Mock()
+    bridge.tx_and_publish()
+    bridge.pub_robot_state.publish.assert_called_once()
+
+
+def test_commands_continue_while_a_reply_is_missing():
+    bridge = make_bridge()
+    bridge.ser = Mock(out_waiting=0)
+    bridge.listener_callback(SimpleNamespace(xdes=0.0, ydes=0.0, q1des=0.1, q2des=1.5))
+    bridge.next_diagnostic_time = float('inf')
+    bridge.tx_and_publish()
+    assert bridge.pending_request == b'R'
+    bridge.ser.write.reset_mock()
+    bridge.pending_request_time = serial_interface.time.monotonic()
+    bridge.tx_and_publish()
+    sent = bridge.ser.write.call_args.args[0]
+    assert sent[:1] == b'J' and len(sent) == 33
+
+
+def test_diagnostic_reply_publishes_torques_and_rate_is_settable():
+    bridge = make_bridge()
+    bridge.pending_request = b'D'
+    bridge.handle_response(diagnostic_packet())
+    data = bridge.pub_board.publish.call_args.args[0].data
+    assert len(data) == 7 and data[0] == pytest.approx(3.199)
+    assert bridge.on_parameters([SimpleNamespace(name='diagnostic_rate', value=10.0)]).successful
+    assert bridge.diagnostic_period == pytest.approx(0.1)
+    assert not bridge.on_parameters([SimpleNamespace(name='diagnostic_rate', value=100.0)]).successful
