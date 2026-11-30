@@ -11,7 +11,7 @@ Q_MAX = np.array([4.3, 3.0])
 V_MAX = 2.5
 A_MAX = 15.0
 OMEGA = 14.0
-LAG_TAU = 0.15
+LAG_TAU = 0.20
 LEAD_MAX = 0.3
 V_OUT_MAX = 3.5
 FOLLOW_DELAY = 0.4
@@ -23,11 +23,15 @@ STALL_TIME = 1.5
 STATE_JUMP_MAX = 0.5
 START_MARGIN = 0.05
 BRANCH_LIMIT_MARGIN = 0.02
-LEAD_TIME = 0.25
+LEAD_TIME = 0.35
+SMOOTH_TAU = 0.15
+SMOOTH_WINDOW = 0.4
+REACQUIRE_GAP = 0.15
+OUTPUT_TAPS = (2, 3)
 COAST_TIME = 1.0
 COAST_TAU = 0.4
 TRACK_TAU = 0.12
-RANGE_TAU = 0.5
+RANGE_TAU = 0.3
 TARGET_V_MAX = 0.6
 DEADBAND = 0.003
 BRANCH_MARGIN = 0.05
@@ -186,6 +190,7 @@ class MarkerTracker:
         self.v_max = v_max
         self.coast_tau = coast_tau
         self.reset_gap = reset_gap
+        self.soft_reacquire = True
         self.p = None
         self.v = np.zeros(2)
         self.t = None
@@ -205,6 +210,7 @@ class MarkerTracker:
         dt = t - self.t
         if dt <= 0:
             return
+        reacquired = self.soft_reacquire and dt > REACQUIRE_GAP
         if dt > 0.15:
             self.p, self.v = self.predict(t, 0.0), self.v * math.exp(-dt / self.coast_tau)
         else:
@@ -219,7 +225,8 @@ class MarkerTracker:
         for part, tau in parts:
             theta = math.exp(-dt / tau)
             self.p = self.p + (1 - theta * theta) * part
-            self.v = self.v + (1 - theta) ** 2 / dt * part
+            if not reacquired:
+                self.v = self.v + (1 - theta) ** 2 / dt * part
         speed = float(np.linalg.norm(self.v))
         if speed > self.v_max:
             self.v *= self.v_max / speed
@@ -312,7 +319,8 @@ class VisualServo:
 
     def __init__(self, d_goal=D_GOAL, v_max=V_MAX, a_max=A_MAX, omega=OMEGA, lag_tau=LAG_TAU,
                  lead_time=LEAD_TIME, coast_time=COAST_TIME, deadband=DEADBAND,
-                 q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX):
+                 q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX, smooth_tau=SMOOTH_TAU,
+                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS):
         self.d_goal = d_goal
         self.v_max = v_max
         self.a_max = a_max
@@ -322,6 +330,9 @@ class VisualServo:
         self.coast_time = coast_time
         self.deadband = deadband
         self.v_out_max = v_out_max
+        self.smooth_tau = smooth_tau
+        self.smooth_window = smooth_window
+        self.output_taps = tuple(int(n) for n in output_taps)
         self.q_min = np.asarray(q_min, dtype=float)
         self.q_max = np.asarray(q_max, dtype=float)
         self.mount = mount_transform() if mount is None else np.asarray(mount, dtype=float)
@@ -338,6 +349,43 @@ class VisualServo:
         self.qd = np.zeros(2)
         self.branch = 1.0
         self.t = 0.0
+        self.reset_smoothing()
+
+    def reset_smoothing(self):
+        self.q_s = None
+        self.smooth_until = -1.0
+        self.last_mode = None
+        self.last_seen = None
+        self.taps = [[] for _ in self.output_taps]
+
+    def output_delay(self, dt):
+        return sum((n - 1) / 2 * dt for n in self.output_taps)
+
+    def smooth_target(self, q_target, mode, seen, dt):
+        if seen and self.last_seen is not None and self.t - self.last_seen > REACQUIRE_GAP:
+            self.smooth_until = self.t + self.smooth_window
+        if seen:
+            self.last_seen = self.t
+        if q_target is None:
+            self.last_mode = mode
+            return None
+        if self.last_mode is not None and mode != self.last_mode:
+            self.smooth_until = self.t + self.smooth_window
+        self.last_mode = mode
+        if self.q_s is None or self.smooth_tau <= 0:
+            self.q_s = np.array(q_target, dtype=float)
+        elif self.t < self.smooth_until or mode != 'track':
+            self.q_s = self.q_s + (1 - math.exp(-dt / self.smooth_tau)) * (np.asarray(q_target) - self.q_s)
+        else:
+            self.q_s = np.array(q_target, dtype=float)
+        return self.q_s.copy()
+
+    def filter_output(self, q):
+        for n, buf in zip(self.output_taps, self.taps):
+            buf.append(np.array(q, dtype=float))
+            del buf[:-n]
+            q = np.mean(buf, axis=0)
+        return q
 
     def reset(self, q):
         self.q_cmd = np.clip(np.asarray(q, dtype=float), self.q_min, self.q_max)
@@ -346,6 +394,7 @@ class VisualServo:
         self.branch = 1.0 if math.sin(self.q_cmd[1] + self.alpha) >= 0 else -1.0
         self.tracker.reset()
         self.t = 0.0
+        self.reset_smoothing()
 
     def marker_in_base(self, p_cam, q):
         p = camera_transform(q, self.mount) @ np.array([p_cam[0], p_cam[1], p_cam[2], 1.0])
@@ -457,7 +506,8 @@ class VisualServo:
         if self.tracker.p is not None:
             age = self.tracker.age(self.t)
             info['lost'] = age > self.coast_time
-            target = self.tracker.predict(self.t, self.lead_time if age <= self.coast_time else 0.0)
+            lead = self.lead_time + self.output_delay(dt)
+            target = self.tracker.predict(self.t, lead if age <= self.coast_time else 0.0)
             if info['lost']:
                 target = self.tracker.predict(self.tracker.t + self.coast_time, 0.0)
             info['target'] = target
@@ -469,11 +519,13 @@ class VisualServo:
                 q_target = np.clip(q_target, self.q_min, self.q_max)
                 info.update(held=False, mode=mode, reachable=reachable, inside_limits=inside, q_ik=q_target,
                             d_target=d_target)
+            q_target = self.smooth_target(q_target, info['mode'], p_cam is not None, dt)
         self.advance(q_target, dt)
         lead = np.clip(self.lag_tau * self.qd, -LEAD_MAX, LEAD_MAX)
         q_out = np.clip(self.q_cmd + lead, self.q_min, self.q_max)
         if self.branch * math.sin(q_out[1] + self.alpha) < 0.02 and abs(q_out[1] + self.alpha) < 1.0:
             q_out[1] = self.q_cmd[1]
+        q_out = np.clip(self.filter_output(q_out), self.q_min, self.q_max)
         step_max = self.v_out_max * dt
         q_out = np.clip(self.q_out + np.clip(q_out - self.q_out, -step_max, step_max), self.q_min, self.q_max)
         self.q_out = q_out.copy()

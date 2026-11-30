@@ -410,3 +410,36 @@ def test_state_fault_uses_the_given_limits():
     assert sc.state_fault([5.5, 1.0], q_min=wide_min, q_max=wide_max) is None
     assert sc.state_fault([6.2, 1.0], q_min=wide_min, q_max=wide_max) is not None
     assert sc.state_fault([1.0, 3.2], q_min=wide_min, q_max=wide_max) is not None
+
+
+def test_output_filter_turns_a_step_into_a_ramp():
+    servo = sc.VisualServo(output_taps=(2, 3))
+    servo.reset([0.0, 1.0])
+    outs = [servo.filter_output(np.array([0.0, 1.0])) for _ in range(3)]
+    outs += [servo.filter_output(np.array([0.3, 1.0])) for _ in range(5)]
+    steps = np.diff([o[0] for o in outs])
+    assert outs[-1][0] == pytest.approx(0.3)
+    assert steps.max() < 0.3 * 0.6 and np.all(steps >= -1e-12)
+
+
+def test_target_jump_at_a_mode_switch_is_smoothed():
+    servo = sc.VisualServo()
+    servo.reset([0.0, 1.5])
+    servo.t = 1.0
+    first = servo.smooth_target(np.array([0.0, 1.5]), 'track', True, 1 / 30)
+    servo.t += 1 / 30
+    jumped = servo.smooth_target(np.array([0.5, 1.5]), 'joint_limited', True, 1 / 30)
+    assert first[0] == 0.0 and 0.0 < jumped[0] < 0.2
+    for _ in range(30):
+        servo.t += 1 / 30
+        out = servo.smooth_target(np.array([0.5, 1.5]), 'track', True, 1 / 30)
+    assert out[0] == pytest.approx(0.5, abs=0.02)
+
+
+def test_tracker_does_not_learn_a_velocity_from_a_reacquisition_jump():
+    tracker = sc.MarkerTracker()
+    for k in range(10):
+        tracker.update([0.3, 0.0], k / 30)
+    tracker.update([0.4, 0.0], 10 / 30 + 0.5)
+    assert np.linalg.norm(tracker.v) < 1e-6
+    assert tracker.p[0] > 0.3

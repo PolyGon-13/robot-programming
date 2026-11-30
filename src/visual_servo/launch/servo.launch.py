@@ -12,7 +12,7 @@ from visual_servo.paths import data_dir, repo_root
 def nodes(context):
     value = context.perform_substitution
     params = {}
-    for name in ('v_max', 'a_max', 'image_delay'):
+    for name in ('v_max', 'a_max', 'image_delay', 'range_tau', 'lead_time', 'lag_tau'):
         text = value(LaunchConfiguration(name)).strip()
         if text:
             params[name] = float(text)
@@ -47,5 +47,8 @@ def generate_launch_description():
         DeclareLaunchArgument('v_max', default_value='', description='Controller speed limit (rad/s), empty = default'),
         DeclareLaunchArgument('a_max', default_value='', description='Controller acceleration limit, empty = default'),
         DeclareLaunchArgument('image_delay', default_value='', description='Marker/joint time alignment (s), empty = default'),
+        DeclareLaunchArgument('range_tau', default_value='', description='Distance filter time constant (s), empty = default'),
+        DeclareLaunchArgument('lead_time', default_value='', description='Marker look-ahead (s), empty = default'),
+        DeclareLaunchArgument('lag_tau', default_value='', description='Robot lag compensation (s), empty = default'),
         OpaqueFunction(function=nodes),
     ])
