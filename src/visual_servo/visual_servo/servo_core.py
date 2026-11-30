@@ -6,8 +6,8 @@ L1 = 0.143
 JOINT1_Z = 0.128
 JOINT2_Z = 0.052
 D_GOAL = 0.20
-Q_MIN = np.array([-3.0, -3.0])
-Q_MAX = np.array([3.0, 3.0])
+Q_MIN = np.array([-6.0, -3.0])
+Q_MAX = np.array([4.3, 3.0])
 V_MAX = 2.5
 A_MAX = 15.0
 OMEGA = 14.0
@@ -33,8 +33,9 @@ DEADBAND = 0.003
 BRANCH_MARGIN = 0.05
 D_RANGE = (0.12, 0.80)
 
-CAM_BACK_X = 0.088
+CAM_BACK_X = 0.0895
 CAM_CENTER_Y = 0.0
+CAM_YAW = 0.00925
 CAM_BOTTOM_Z = 0.016
 CAM_WIDTH = 0.090
 CAM_HEIGHT = 0.025
@@ -43,6 +44,8 @@ CAM_ORIGIN_BEHIND_FRONT = 0.0043
 CAM_ORIGIN_FROM_CENTER_Y = 0.0175
 COLOR_XYZ = (-0.00022, 0.01483, 0.00014)
 COLOR_RPY = (0.0084, -0.0010, 0.0045)
+CAMERA = 'ir'
+IMAGE_DELAY = 0.028
 
 
 def rot_x(a):
@@ -79,14 +82,16 @@ def quat_to_matrix(x, y, z, w):
 
 
 def mount_transform(cam_center_y=CAM_CENTER_Y, cam_bottom_z=CAM_BOTTOM_Z, cam_back_x=CAM_BACK_X,
-                    cam_yaw=0.0, cam_pitch=0.0, cam_roll=0.0):
+                    cam_yaw=CAM_YAW, cam_pitch=0.0, cam_roll=0.0, camera=CAMERA):
+    if camera not in ('ir', 'color'):
+        raise ValueError(f"camera must be 'ir' or 'color', not {camera!r}")
     camera_link = transform((
         cam_back_x + CAM_DEPTH - CAM_ORIGIN_BEHIND_FRONT,
         cam_center_y + CAM_ORIGIN_FROM_CENTER_Y,
         cam_bottom_z + CAM_HEIGHT / 2), (cam_roll, cam_pitch, cam_yaw))
-    color = transform(COLOR_XYZ, COLOR_RPY)
+    sensor = transform(COLOR_XYZ, COLOR_RPY) if camera == 'color' else np.eye(4)
     optical = transform(rpy=(-math.pi / 2, 0.0, -math.pi / 2))
-    return camera_link @ color @ optical
+    return camera_link @ sensor @ optical
 
 
 def link2_transform(q):
@@ -271,6 +276,24 @@ class FollowWatchdog:
         else:
             self.stall_since = None
         return False
+
+
+def wrap_angle(a):
+    return (np.asarray(a, dtype=float) + math.pi) % (2 * math.pi) - math.pi
+
+
+def continuous_angles(q_raw, q_prev):
+    return np.asarray(q_prev, dtype=float) + wrap_angle(np.asarray(q_raw, dtype=float) - np.asarray(q_prev, dtype=float))
+
+
+def turn_offset(q_meas, q_applied, tolerance=1.2):
+    diff = np.asarray(q_applied, dtype=float) - np.asarray(q_meas, dtype=float)
+    if not np.all(np.isfinite(diff)):
+        return None
+    turns = np.round(diff / (2 * math.pi))
+    if np.max(np.abs(diff - 2 * math.pi * turns)) > tolerance:
+        return None
+    return turns.astype(int)
 
 
 def state_fault(q, q_prev=None, q_min=Q_MIN, q_max=Q_MAX, margin=START_MARGIN, jump=STATE_JUMP_MAX):

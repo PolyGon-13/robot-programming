@@ -28,12 +28,14 @@ def urdf_transform(joint, q=0.0):
 def test_constants_match_urdf():
     out = subprocess.run(['xacro', XACRO], capture_output=True, text=True, check=True).stdout
     joints = {j.get('name'): j for j in ET.fromstring(out).findall('joint')}
-    for q in ([0.0, math.pi / 2], [0.7, -1.2], [-1.3, 2.1]):
-        expected = (urdf_transform(joints['base_joint']) @ urdf_transform(joints['joint1'], q[0])
-                    @ urdf_transform(joints['joint2'], q[1]) @ urdf_transform(joints['camera_joint'])
-                    @ urdf_transform(joints['camera_color_joint'])
-                    @ urdf_transform(joints['camera_color_optical_joint']))
-        assert np.allclose(sc.camera_transform(q, sc.mount_transform()), expected, atol=1e-9)
+    chains = {'color': ['camera_color_joint', 'camera_color_optical_joint'], 'ir': ['camera_infra1_optical_joint']}
+    for camera, chain in chains.items():
+        for q in ([0.0, math.pi / 2], [0.7, -1.2], [-1.3, 2.1]):
+            expected = (urdf_transform(joints['base_joint']) @ urdf_transform(joints['joint1'], q[0])
+                        @ urdf_transform(joints['joint2'], q[1]) @ urdf_transform(joints['camera_joint']))
+            for name in chain:
+                expected = expected @ urdf_transform(joints[name])
+            assert np.allclose(sc.camera_transform(q, sc.mount_transform(camera=camera)), expected, atol=1e-9)
 
 
 def test_optical_axis_along_link2_at_start_pose():
@@ -188,8 +190,8 @@ def test_tracker_follows_a_moving_marker_and_predicts_ahead():
 
 def test_joint1_limit_centres_with_joint2():
     servo = sc.VisualServo()
-    q0 = np.array([2.85, 0.6])
-    marker = marker_ahead(np.array([3.3, 0.4]), servo.d_goal)
+    q0 = np.array([sc.Q_MAX[0] - 0.15, 0.6])
+    marker = marker_ahead(np.array([sc.Q_MAX[0] + 0.3, 0.4]), servo.d_goal)
     q, (e_theta, _, _), modes = run_static(servo, q0, marker)
     assert 'joint_limited' in modes
     assert abs(q[0] - sc.Q_MAX[0]) <= 0.01
@@ -363,8 +365,12 @@ def test_follow_watchdog():
 
 def test_state_fault():
     assert sc.state_fault([0.0, 1.5]) is None
-    assert sc.state_fault([3.04, 0.0]) is None
-    assert sc.state_fault([3.2, 0.0]) is not None
+    assert sc.state_fault([0.0, 3.04]) is None
+    assert sc.state_fault([0.0, 3.2]) is not None
+    assert sc.state_fault([4.34, 0.0]) is None
+    assert sc.state_fault([4.4, 0.0]) is not None
+    assert sc.state_fault([-6.04, 0.0]) is None
+    assert sc.state_fault([-6.1, 0.0]) is not None
     assert sc.state_fault([2.2e23, 0.0]) is not None
     assert sc.state_fault([float('nan'), 0.0]) is not None
     assert sc.state_fault([0.0, 1.0], [0.0, 0.4]) is not None
@@ -375,3 +381,32 @@ def test_joint2_limit_must_stay_off_the_folded_crossing():
     with pytest.raises(ValueError):
         sc.VisualServo(q_max=[3.0, math.pi])
     sc.VisualServo(q_max=[3.0, 3.0])
+
+
+def test_turn_offset_finds_full_turns():
+    assert list(sc.turn_offset([1.626, -0.307], [7.9109, -6.5870])) == [1, -1]
+    assert list(sc.turn_offset([1.917, -1.284], [1.9205, -1.2858])) == [0, 0]
+    assert list(sc.turn_offset([3.10, -3.12], [-3.17, 3.15])) == [-1, 1]
+    assert sc.turn_offset([0.0, 0.0], [1.5, 0.0]) is None
+    assert list(sc.turn_offset([0.293, 2.172], [-5.990, 1.618])) == [-1, 0]
+    assert sc.turn_offset([0.0, 0.0], [float('nan'), 0.0]) is None
+
+
+def test_wrap_angle_keeps_small_errors():
+    assert np.allclose(sc.wrap_angle([0.1, -0.2, 2 * math.pi + 0.3, -2 * math.pi - 0.3]), [0.1, -0.2, 0.3, -0.3])
+
+
+def test_continuous_angles_follow_past_pi():
+    q = np.array([3.05, 1.0])
+    for raw in ([3.12, 1.0], [-3.10, 1.0], [-2.90, 1.05]):
+        q = sc.continuous_angles(raw, q)
+    assert np.allclose(q, [-2.90 + 2 * math.pi, 1.05])
+    q = sc.continuous_angles([2.9, 1.0], [-3.1 + 2 * math.pi, 1.0])
+    assert abs(q[0] - 2.9) < 1e-9
+
+
+def test_state_fault_uses_the_given_limits():
+    wide_min, wide_max = [-6.0, -3.0], [6.0, 3.0]
+    assert sc.state_fault([5.5, 1.0], q_min=wide_min, q_max=wide_max) is None
+    assert sc.state_fault([6.2, 1.0], q_min=wide_min, q_max=wide_max) is not None
+    assert sc.state_fault([1.0, 3.2], q_min=wide_min, q_max=wide_max) is not None

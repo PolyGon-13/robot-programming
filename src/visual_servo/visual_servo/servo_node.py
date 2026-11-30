@@ -13,6 +13,7 @@ from twolink_msgs.msg import CMD, XYpos
 from visual_servo import servo_core as sc
 
 MODES = ['track', 'distance_limited', 'joint_limited', 'hold']
+BOARD_WAIT = 3.0
 
 
 class ServoNode(Node):
@@ -24,8 +25,8 @@ class ServoNode(Node):
             ('deadband', sc.DEADBAND), ('track_tau', sc.TRACK_TAU), ('range_tau', sc.RANGE_TAU),
             ('q_min', list(sc.Q_MIN)), ('q_max', list(sc.Q_MAX)),
             ('cam_center_y', sc.CAM_CENTER_Y), ('cam_bottom_z', sc.CAM_BOTTOM_Z), ('cam_back_x', sc.CAM_BACK_X),
-            ('cam_yaw', 0.0), ('cam_pitch', 0.0), ('cam_roll', 0.0),
-            ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', 0.0), ('v_out_max', sc.V_OUT_MAX),
+            ('cam_yaw', sc.CAM_YAW), ('cam_pitch', 0.0), ('cam_roll', 0.0), ('camera', sc.CAMERA),
+            ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', sc.IMAGE_DELAY), ('v_out_max', sc.V_OUT_MAX),
             ('follow_delay', sc.FOLLOW_DELAY), ('follow_limit', sc.FOLLOW_LIMIT), ('follow_time', sc.FOLLOW_TIME),
             ('marker_topic', '/aruco_detector/pose')])
         v = {x.name: x.value for x in p}
@@ -34,7 +35,7 @@ class ServoNode(Node):
             lead_time=v['lead_time'], coast_time=v['coast_time'], deadband=v['deadband'],
             q_min=v['q_min'], q_max=v['q_max'], v_out_max=v['v_out_max'],
             mount=sc.mount_transform(v['cam_center_y'], v['cam_bottom_z'], v['cam_back_x'],
-                                     v['cam_yaw'], v['cam_pitch'], v['cam_roll']))
+                                     v['cam_yaw'], v['cam_pitch'], v['cam_roll'], v['camera']))
         self.servo.tracker.tau = v['track_tau']
         self.servo.tracker.range_tau = v['range_tau']
         self.ring = sc.reach_ring(self.servo.l2, self.servo.alpha, 1.0, self.servo.q_min, self.servo.q_max)
@@ -53,6 +54,11 @@ class ServoNode(Node):
         self.debug_pub = self.create_publisher(Float64MultiArray, 'visual_servo/debug', 10)
         self.create_subscription(XYpos, 'robot_state', self.on_state, 50)
         self.create_subscription(Pose, v['marker_topic'], self.on_marker, 10)
+        self.board = None
+        self.turns = None
+        self.last_raw = None
+        self.first_state_time = None
+        self.create_subscription(CMD, 'board_target', self.on_board, 10)
         self.create_timer(self.dt, self.on_timer)
         self.get_logger().info(
             f"visual_servo: d_goal {v['d_goal']} m, rate {v['rate']:.0f} Hz, v_max {v['v_max']} rad/s, a_max "
@@ -62,7 +68,31 @@ class ServoNode(Node):
 
     def on_state(self, msg):
         now = time.monotonic()
-        q = (msg.qpos1, msg.qpos2)
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+        if not np.all(np.isfinite(raw)):
+            self.stop(f'/robot_state ({raw[0]:.3g}, {raw[1]:.3g}) is not finite', hold=False)
+            return
+        self.last_raw = raw
+        if self.first_state_time is None:
+            self.first_state_time = now
+        if self.turns is None and not self.started:
+            found = sc.turn_offset(raw, self.board) if self.board is not None else None
+            if found is not None:
+                self.turns = found
+            elif now - self.first_state_time > BOARD_WAIT:
+                self.turns = np.zeros(2, dtype=int)
+                self.get_logger().warning('No usable /board_target: assuming the joints are within one turn.')
+            if self.turns is not None:
+                self.state_t, self.state_q = [], []
+                if np.any(self.turns != 0):
+                    self.get_logger().warning(f'Joints start {self.turns[0]:+d} / {self.turns[1]:+d} full turns away '
+                                              'from the reported angles: using the continuous angles.')
+        if self.turns is None:
+            return
+        if self.state_q:
+            q = tuple(sc.continuous_angles(raw, self.state_q[-1]))
+        else:
+            q = tuple(raw + 2 * math.pi * self.turns)
         recent = self.state_q[-1] if self.state_t and now - self.state_t[-1] < 1.0 else None
         reason = sc.state_fault(q, recent, self.servo.q_min, self.servo.q_max)
         if reason is not None:
@@ -98,6 +128,18 @@ class ServoNode(Node):
         msg = CMD()
         msg.q1des, msg.q2des = float(q[0]), float(q[1])
         self.cmd_pub.publish(msg)
+
+    def on_board(self, msg):
+        self.board = np.array([msg.q1des, msg.q2des])
+        if self.started or self.last_raw is None:
+            return
+        found = sc.turn_offset(self.last_raw, self.board)
+        if found is not None and (self.turns is None or np.any(found != self.turns)):
+            if self.turns is not None:
+                self.get_logger().warning(f'Board target shows the joints {found[0]:+d} / {found[1]:+d} full turns '
+                                          'away from the reported angles: using the continuous angles.')
+            self.turns = found
+            self.state_t, self.state_q = [], []
 
     def stop(self, reason, hold=True):
         if self.fault is not None:
