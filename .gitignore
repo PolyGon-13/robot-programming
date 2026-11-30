@@ -12,3 +12,7 @@ __pycache__/
 sim/logs/
 sim/outputs/
 sim/assets/usd/
+data/
+src/visual_servo/test/sim_closed_loop.py
+.venv-rerun/
+.venv-sim/

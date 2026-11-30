@@ -11,13 +11,14 @@ from scipy.optimize import least_squares
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from visual_servo import servo_core as sc
+from visual_servo.paths import data_dir
 
-FOCAL_PX = 606.5
+FOCAL_PX = 430.2
 SIGMA_PX = 0.3
 SIGMA_RANGE = 0.002
 SIGMA_RANGE_AT = 0.25
 NAMES = ['cam_back_x', 'cam_center_y', 'cam_yaw', 'cam_pitch', 'cam_roll']
-NOMINAL = [sc.CAM_BACK_X, sc.CAM_CENTER_Y, 0.0, 0.0, 0.0]
+NOMINAL = [sc.CAM_BACK_X, sc.CAM_CENTER_Y, sc.CAM_YAW, 0.0, 0.0]
 
 
 def mount_of(params, cam_bottom_z):
@@ -80,6 +81,35 @@ def fit(samples, tilt=True, cam_bottom_z=sc.CAM_BOTTOM_Z, start=None):
                 rms_across=float(np.sqrt(np.mean(np.square(across)))), along=along, across=across)
 
 
+def planar_residuals(x, samples, places, start, cam_bottom_z):
+    mount = [x[0], x[1], x[2], start[3], start[4]]
+    markers = np.asarray(x[3:]).reshape(len(places), 2)
+    out = []
+    for s in samples:
+        b = (sc.camera_transform(s['q'], mount_of(mount, cam_bottom_z)) @ np.append(s['p'], 1.0))[:2]
+        out.append(b - markers[places.index(s['placement'])])
+    return np.concatenate(out)
+
+
+def fit_planar(samples, cam_bottom_z=sc.CAM_BOTTOM_Z, start=None):
+    places = sorted({s['placement'] for s in samples})
+    start = list(NOMINAL if start is None else start)
+    guess = []
+    for k in places:
+        pts = [(sc.camera_transform(s['q'], mount_of(start, cam_bottom_z)) @ np.append(s['p'], 1.0))[:2]
+               for s in samples if s['placement'] == k]
+        guess.append(np.mean(pts, axis=0))
+    x0 = np.concatenate([start[:3], np.concatenate(guess)])
+    sol = least_squares(planar_residuals, x0, args=(samples, places, start, cam_bottom_z), method='lm')
+    dof = max(1, sol.fun.size - sol.x.size)
+    chi2 = float(sol.fun @ sol.fun) / dof
+    sigma = np.sqrt(np.diag(np.linalg.pinv(sol.jac.T @ sol.jac) * chi2))[:3]
+    mount = [sol.x[0], sol.x[1], sol.x[2], start[3], start[4]]
+    rms = float(np.sqrt(np.mean(sol.fun ** 2)))
+    return dict(mount=mount, sigma=list(sigma) + [0.0, 0.0], markers=np.asarray(sol.x[3:]).reshape(-1, 2),
+                places=places, chi2=chi2, rms_plane=rms, rms_along=float('nan'), rms_across=float('nan'))
+
+
 def base_scatter(samples, mount, cam_bottom_z):
     out = {}
     for k in sorted({s['placement'] for s in samples}):
@@ -89,13 +119,21 @@ def base_scatter(samples, mount, cam_bottom_z):
     return out
 
 
-def report(samples, tilt, cam_bottom_z):
+def report(samples, tilt, cam_bottom_z, method='planar'):
     places = sorted({s['placement'] for s in samples})
     lines = [f'# Camera mount calibration {time.strftime("%Y-%m-%d %H:%M")}', '',
              f'{len(samples)} static poses, {len(places)} marker placements, camera height fixed '
              f'(cam_bottom_z {cam_bottom_z} m: it cannot be found with two vertical joint axes).', '']
-    res = fit(samples, tilt, cam_bottom_z)
-    if tilt and max(abs(res['mount'][3]), abs(res['mount'][4])) > math.radians(5):
+    if method == 'planar':
+        lines += ['Method: planar (default). Only the horizontal marker position in the base frame is used, unweighted; '
+                  'fits cam_back_x, cam_center_y, cam_yaw. Vertical errors (arm sag, axes not exactly vertical) cannot '
+                  'pull the fit. On 2026-11-30 the weighted 3D fit gave cam_center_y 11.6 +- 7 mm and made two of three '
+                  'placements worse; the planar fit gave a stable result.', '']
+        res = fit_planar(samples, cam_bottom_z)
+        tilt = False
+    else:
+        res = fit(samples, tilt, cam_bottom_z)
+    if method != 'planar' and tilt and max(abs(res['mount'][3]), abs(res['mount'][4])) > math.radians(5):
         lines += ['Pitch/roll estimate above 5 deg is not plausible: refitted with pitch = roll = 0.', '']
         tilt = False
         res = fit(samples, tilt, cam_bottom_z)
@@ -107,9 +145,13 @@ def report(samples, tilt, cam_bottom_z):
             lines.append(f'| {name} (deg) | {math.degrees(NOMINAL[i]):.2f} | {math.degrees(res["mount"][i]):.3f} | '
                          f'{math.degrees(res["sigma"][i]):.3f} |')
     before, after = base_scatter(samples, NOMINAL, cam_bottom_z), base_scatter(samples, res['mount'], cam_bottom_z)
-    lines += ['', f'Residual RMS: along the view ray {res["rms_along"] * 1e3:.2f} mm, across {res["rms_across"] * 1e3:.2f} mm; '
-              f'reduced chi2 {res["chi2"]:.2f} (about 1 = noise as assumed; much larger = joint backlash, marker moved, '
-              'intrinsics or link length).', '',
+    if method == 'planar':
+        lines += ['', f'Residual RMS in the horizontal plane {res["rms_plane"] * 1e3:.2f} mm.', '']
+    else:
+        lines += ['', f'Residual RMS: along the view ray {res["rms_along"] * 1e3:.2f} mm, across '
+                  f'{res["rms_across"] * 1e3:.2f} mm; reduced chi2 {res["chi2"]:.2f} (about 1 = noise as assumed; much '
+                  'larger = joint backlash, marker moved, intrinsics or link length).', '']
+    lines += [
               '| placement | poses | base-frame marker scatter, nominal mount (mm) | fitted mount (mm) |', '|---|---|---|---|']
     for k in places:
         n = sum(s['placement'] == k for s in samples)
@@ -118,7 +160,8 @@ def report(samples, tilt, cam_bottom_z):
         lines += ['', '| left out | cam_back_x (mm) | cam_center_y (mm) | cam_yaw (deg) | scatter of the left-out placement (mm) |',
                   '|---|---|---|---|---|']
         for k in places:
-            part = fit([s for s in samples if s['placement'] != k], tilt, cam_bottom_z)
+            rest = [s for s in samples if s['placement'] != k]
+            part = fit_planar(rest, cam_bottom_z) if method == 'planar' else fit(rest, tilt, cam_bottom_z)
             held = base_scatter([s for s in samples if s['placement'] == k], part['mount'], cam_bottom_z)[k]
             lines.append(f'| {k} | {part["mount"][0] * 1e3:.2f} | {part["mount"][1] * 1e3:.2f} | '
                          f'{math.degrees(part["mount"][2]):.3f} | {held * 1e3:.2f} |')
@@ -187,16 +230,18 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     c = sub.add_parser('capture')
     c.add_argument('--placement', type=int, required=True, help='number of the marker placement (1, 2, 3, ...)')
-    c.add_argument('--file', default=os.path.expanduser('~/rp_calibration/mount/samples.json'))
+    c.add_argument('--file', default=data_dir('calibration', 'mount', 'samples.json'))
     c.add_argument('--marker-topic', default='/aruco_detector/pose')
     c.add_argument('--still-time', type=float, default=1.5)
     c.add_argument('--still-rad', type=float, default=0.002)
     c.add_argument('--frames', type=int, default=20)
     c.add_argument('--min-move', type=float, default=0.05)
     f = sub.add_parser('fit')
-    f.add_argument('--file', default=os.path.expanduser('~/rp_calibration/mount/samples.json'))
+    f.add_argument('--file', default=data_dir('calibration', 'mount', 'samples.json'))
     f.add_argument('--cam-bottom-z', type=float, default=sc.CAM_BOTTOM_Z)
-    f.add_argument('--no-tilt', action='store_true', help='keep camera pitch and roll at zero')
+    f.add_argument('--no-tilt', action='store_true', help='weighted method: keep camera pitch and roll at zero')
+    f.add_argument('--weighted', action='store_true',
+                   help='old weighted 3D fit (also pitch, roll); sensitive to vertical errors of the arm')
     args = parser.parse_args()
     if args.command == 'capture':
         capture(args)
@@ -206,7 +251,7 @@ def main():
     if len(samples) < 6 or min(sum(s['placement'] == k for s in samples) for k in places) < 3:
         print(f'{len(samples)} poses: need at least 3 per placement and 6 in total (24 over 3 placements recommended).')
         return
-    text, res = report(samples, not args.no_tilt, args.cam_bottom_z)
+    text, res = report(samples, not args.no_tilt, args.cam_bottom_z, 'weighted' if args.weighted else 'planar')
     out = os.path.join(os.path.dirname(os.path.abspath(args.file)), 'report.md')
     with open(out, 'w') as fh:
         fh.write(text + '\n')

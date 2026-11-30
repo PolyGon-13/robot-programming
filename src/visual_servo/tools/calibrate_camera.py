@@ -2,10 +2,14 @@
 import argparse
 import json
 import os
+import sys
 import time
 
 import cv2
 import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from visual_servo.paths import data_dir
 
 CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 50, 1e-4)
 
@@ -173,9 +177,9 @@ def main():
     parser.add_argument('--target', type=int, default=40)
     parser.add_argument('--still-px', type=float, default=2.0)
     parser.add_argument('--min-dist', type=float, default=0.08)
-    parser.add_argument('--image', default='/camera/camera/color/image_raw')
-    parser.add_argument('--info', default='/camera/camera/color/camera_info')
-    parser.add_argument('--out-dir', default=os.path.expanduser(time.strftime('~/rp_calibration/%Y%m%d_%H%M%S')))
+    parser.add_argument('--image', default='/camera/camera/infra1/image_rect_raw')
+    parser.add_argument('--info', default='/camera/camera/infra1/camera_info')
+    parser.add_argument('--out-dir', default=data_dir('calibration', time.strftime('%Y%m%d_%H%M%S')))
     args = parser.parse_args()
     obj = board_points(args.cols, args.rows, args.square)
     corner_list, size, factory = capture(args, obj)
