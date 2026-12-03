@@ -4,7 +4,9 @@
  1. 마커 측정(카메라 좌표 위치 + 자세) + 촬영 시점 관절각 → 정기구학으로 base 좌표 마커 위치·법선 방향
  2. 필터: 위치는 저역통과 + 속도 예측, 법선 방향은 저역통과 + 튀는 값(자세 추정 뒤집힘) 거르기
  3. 목표 관절각 q_goal
-    - mode='parallel' (기본): 카메라가 마커를 정면으로(광축 = 마커 법선) + 좌우 중앙. 거리는 자유.
+    - mode='balanced' (기본): 좌우 중앙(필수) + 거리 유지(우선) + 평행(거리를 조금 양보해서 가능한 만큼).
+        가중치 w_parallel=0 이면 순수 거리 유지.
+    - mode='parallel': 카메라가 마커를 정면으로(광축 = 마커 법선) + 좌우 중앙. 거리는 자유.
         완전 평행이 불가능하면 중앙은 유지하고 평행은 최대한.
     - mode='distance': 좌우 중앙 + 거리 d_goal 유지 (가상 링크 IK).
         거리 목표가 작업공간 밖이면 좌우 중앙만.
@@ -92,13 +94,15 @@ class AngleFilter:
 
 
 class ServoController:
-    MODES = ('wait', 'parallel', 'parallel_limited', 'track', 'center_only', 'joint_limit', 'lost')
+    MODES = ('wait', 'track', 'distance_limited', 'parallel', 'parallel_limited', 'center_only',
+             'joint_limit', 'lost')
 
-    def __init__(self, mount=None, d_goal=0.20, filter_tau=0.06, kp=6.0, v_max=2.0, a_max=10.0,
-                 lost_timeout=0.5, q_limit=kin.Q_LIMIT, lead_time=0.2, mode='parallel',
-                 dist_range=(0.15, 0.50), normal_tau=0.15):
-        if mode not in ('parallel', 'distance'):
-            raise ValueError("mode 는 'parallel' 또는 'distance'")
+    def __init__(self, mount=None, d_goal=0.20, filter_tau=0.06, kp=6.0, v_max=5.0, a_max=10.0,
+                 lost_timeout=0.5, q_limit=kin.Q_LIMIT, lead_time=0.2, mode='balanced',
+                 dist_range=(0.15, 0.50), normal_tau=0.15, w_parallel=0.3):
+        if mode not in ('balanced', 'parallel', 'distance'):
+            raise ValueError("mode 는 'balanced', 'parallel', 'distance' 중 하나")
+        self.w_parallel = w_parallel
         self.mount = mount or kin.Mount()
         self.mode = mode
         self.d_goal = d_goal
@@ -162,7 +166,16 @@ class ServoController:
         e_par = float('nan')
         q_near = self.q_goal_prev if self.q_goal_prev is not None else self.q_ref
         res = None
-        if self.mode == 'parallel' and self.normal.a is not None and t - self.normal.t <= self.lost_timeout:
+        normal_ok = self.normal.a is not None and t - self.normal.t <= self.lost_timeout
+        if self.mode == 'balanced':
+            r = kin.solve_weighted(m_xy, self.mount, q_near, self.d_goal,
+                                   self.normal.a if normal_ok else None, w_par=self.w_parallel,
+                                   q_limit=self.q_limit, t_range=(0.10, self.dist_range[1]))
+            if r is not None:
+                q, dist, e_par = r
+                mode = 'track' if abs(dist - self.d_goal) < 0.01 else 'distance_limited'
+                return self.finish(q, mode, dist, e_par)
+        if self.mode == 'parallel' and normal_ok:
             res = kin.solve_parallel(m_xy, self.normal.a, self.mount, q_near, self.q_limit, self.dist_range,
                                      d_pref=self.d_goal)
         if res is not None:
@@ -170,6 +183,9 @@ class ServoController:
             mode = 'parallel' if abs(e_par) < math.radians(2.0) else 'parallel_limited'
         else:
             q, mode, dist = self.solve_distance(m_xy)
+        return self.finish(q, mode, dist, e_par)
+
+    def finish(self, q, mode, dist, e_par):
         # 현재 기준각에서 가장 가까운 등가각 (2pi 주기)
         q = self.q_ref + np.array([kin.wrap(q[0] - self.q_ref[0]), kin.wrap(q[1] - self.q_ref[1])])
         if np.any(np.abs(q) > self.q_limit):

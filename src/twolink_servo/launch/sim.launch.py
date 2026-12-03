@@ -19,8 +19,11 @@ def generate_launch_description():
         DeclareLaunchArgument('scenario', default_value='rotate',
                               description='static | lateral | depth | circle | figure8 | step | far | '
                                           'rotate | rotate_lateral | turn_step'),
-        DeclareLaunchArgument('mode', default_value='parallel',
-                              description='parallel: 정면(평행)+좌우 중앙 / distance: 좌우 중앙+거리 유지'),
+        DeclareLaunchArgument('mode', default_value='balanced',
+                              description='balanced: 좌우 중앙+거리 유지(우선)+평행(가능한 만큼) / '
+                                          'parallel: 정면+좌우 중앙(거리 자유) / distance: 좌우 중앙+거리'),
+        DeclareLaunchArgument('w_parallel', default_value='0.3',
+                              description='balanced 모드에서 평행 가중치 (0 = 거리만, 클수록 평행 쪽으로 양보)'),
         DeclareLaunchArgument('yaw_amp_deg', default_value='25.0', description='마커 회전 크기 [deg]'),
         DeclareLaunchArgument('marker_yaw_deg', default_value='0.0', description='마커 기본 회전 [deg] (음수: 로봇이 따라 돌 수 있는 쪽)'),
         DeclareLaunchArgument('speed', default_value='1.0', description='마커 움직임 속도 배율'),
@@ -39,7 +42,8 @@ def generate_launch_description():
                           'yaw_amp_deg': ParameterValue(arg('yaw_amp_deg'), value_type=float),
                           'marker_yaw_deg': ParameterValue(arg('marker_yaw_deg'), value_type=float)}]),
         Node(package='twolink_servo', executable='servo_node', name='twolink_servo', output='screen',
-             parameters=[{'d_goal': ParameterValue(arg('d_goal'), value_type=float), 'mode': arg('mode')}]),
+             parameters=[{'d_goal': ParameterValue(arg('d_goal'), value_type=float), 'mode': arg('mode'),
+                          'w_parallel': ParameterValue(arg('w_parallel'), value_type=float)}]),
         Node(package='rviz2', executable='rviz2', output='log', condition=IfCondition(arg('rviz')),
              arguments=['-d', PathJoinSubstitution([FindPackageShare('twolink_servo'), 'config', 'servo.rviz'])]),
     ])

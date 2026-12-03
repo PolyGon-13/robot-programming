@@ -154,3 +154,30 @@ def test_normal_yaw_roundtrip():
         assert kin.normal_yaw_in_base(quat, q, MOUNT) == pytest.approx(kin.wrap(n_yaw), abs=1e-9)
         _, _, e_par = kin.marker_errors((0, 0, 0.2), quat)
         assert e_par == pytest.approx(-rel, abs=1e-9) or e_par == pytest.approx(rel, abs=1e-9)
+
+
+# ---------------------------------------------------------------- 거리 우선 (balanced)
+@pytest.mark.parametrize('q_true', [(0.0, math.pi / 2), (0.5, 1.0), (-0.6, 1.8)])
+@pytest.mark.parametrize('d', [0.2, 0.3])
+def test_weighted_distance_only_matches_ik(q_true, d):
+    cam, h = kin.camera_pose(q_true, MOUNT)
+    m = cam + d * np.array([math.cos(h), math.sin(h)])
+    q, t, _ = kin.solve_weighted(m, MOUNT, q_ref=np.array(q_true) + 0.05, d_goal=d)
+    x, z = kin.base_to_cam(m, q, MOUNT)
+    assert x == pytest.approx(0.0, abs=1e-9)                  # 좌우 중앙
+    assert z == pytest.approx(d, abs=1e-3)                     # 거리 유지
+    assert q == pytest.approx(np.array(q_true), abs=0.02)
+
+
+@pytest.mark.parametrize('deg', [-25, 25])
+def test_weighted_keeps_distance_first(deg):
+    # 마커가 돌아가 있어도 거리는 거의 유지하고(우선), 평행은 거리 모드보다 나빠지지 않는다
+    q0 = np.array([0.4, 1.2])
+    cam, h = kin.camera_pose(q0, MOUNT)
+    m = cam + 0.2 * np.array([math.cos(h), math.sin(h)])
+    n_yaw = kin.wrap(h + math.pi + math.radians(deg))
+    q, t, e_par = kin.solve_weighted(m, MOUNT, q0, 0.2, normal_yaw=n_yaw, w_par=0.3)
+    x, _ = kin.base_to_cam(m, q, MOUNT)
+    assert x == pytest.approx(0.0, abs=1e-9)
+    assert abs(t - 0.2) < 0.02                                # 거리 오차 2 cm 이내
+    assert abs(e_par) <= math.radians(abs(deg)) + 1e-6       # 평행은 같거나 개선

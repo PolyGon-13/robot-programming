@@ -100,10 +100,19 @@ class SerialSubscriber(Node):
 
         # 타이머: 주기적으로 TX + publish
         self.timer = self.create_timer(pub_period, self.tx_and_publish)
+        # 관절 명령 전송 주기 [Hz]. 기본 10 Hz(위 타이머) 위에, command_rate 가 더 크면
+        # 응답을 요구하지 않는 J 명령만 추가로 보낸다. 9600 baud 에서 J 패킷(33 B)은 약 35 ms 이므로
+        # 상태 요청(R)과 합쳐도 20~25 Hz 까지 가능하다. (아두이노 코드는 그대로)
+        self.last_tx_time = 0.0
+        self.command_rate = float(self.declare_parameter('command_rate', 10.0).value)
+        self.min_tx_gap = 0.035
+        if self.command_rate > 1.0 / pub_period:
+            self.command_timer = self.create_timer(1.0 / self.command_rate, self.tx_command_only)
         self.diagnostic_timer = self.create_timer(2.0, self.report_serial_status)
         self.get_logger().info(
             f'Serial connected: {port}, {baudrate} baud; '
-            'joint command J + 8 float32, state request R, diagnostics D, response 32 bytes')
+            'joint command J + 8 float32, state request R, diagnostics D, response 32 bytes; '
+            f'command rate {max(self.command_rate, 1.0 / pub_period):.0f} Hz')
 
     def report_serial_status(self):
         with self.state_lock:
@@ -285,6 +294,7 @@ class SerialSubscriber(Node):
         if request is not None:
             try:
                 self.ser.write(self.build_packet(request))
+                self.last_tx_time = time.monotonic()
             except Exception as e:
                 with self.state_lock:
                     self.pending_request = None
@@ -318,6 +328,17 @@ class SerialSubscriber(Node):
         msg.qvel2 = q2v
         self.pub_robot_state.publish(msg)
         self.last_published_packet = packet_number
+
+    def tx_command_only(self):
+        """추가 관절 명령 전송 (J + 8 float32, 응답 요청 없음)."""
+        if not self.command_received or time.monotonic() - self.last_tx_time < self.min_tx_gap:
+            return
+        payload = struct.pack('<8f', self.xdes, self.ydes, 0.0, 0.0, self.q1des, self.q2des, 0.0, 0.0)
+        try:
+            self.ser.write(b'J' + payload)
+            self.last_tx_time = time.monotonic()
+        except Exception as e:
+            self.get_logger().error(f"TX error: {e}")
 
     # ---------------- ROS 콜백 ----------------
     def listener_callback(self, cmd: CMD):

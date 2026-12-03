@@ -24,6 +24,7 @@ MODE_TEXT = {
     'parallel': '정면(평행) + 좌우 중앙 추종 중',
     'parallel_limited': '완전 평행 불가: 좌우 중앙 유지, 평행은 최대한',
     'track': '좌우 중앙 + 거리 추종 중',
+    'distance_limited': '거리 목표에서 1cm 이상 벗어남 (작업공간 한계 또는 평행과 절충)',
     'center_only': '거리 목표 도달 불가: 좌우 중앙만 맞춤',
     'joint_limit': '관절 한계: 한계에서 정지',
     'lost': '마커 놓침: 감속 정지',
@@ -35,16 +36,16 @@ class ServoNode(Node):
     def __init__(self):
         super().__init__('twolink_servo')
         p = {x.name: x.value for x in self.declare_parameters('', [
-            ('d_goal', 0.20), ('rate', 30.0), ('kp', 6.0), ('v_max', 2.0), ('a_max', 10.0),
+            ('d_goal', 0.20), ('rate', 30.0), ('kp', 6.0), ('v_max', 5.0), ('a_max', 10.0),
             ('filter_tau', 0.06), ('lead_time', 0.2), ('lost_timeout', 0.5), ('image_delay', 0.05),
-            ('q_limit', kin.Q_LIMIT), ('mode', 'parallel'), ('dist_range', [0.15, 0.50]), ('normal_tau', 0.15),
+            ('q_limit', kin.Q_LIMIT), ('mode', 'balanced'), ('w_parallel', 0.3), ('dist_range', [0.15, 0.50]), ('normal_tau', 0.15),
             ('cam_x', kin.CAM_X), ('cam_y', kin.CAM_Y), ('cam_z', kin.CAM_Z), ('cam_yaw', kin.CAM_YAW),
             ('marker_topic', '/aruco_detector/pose'), ('frame_id', 'base_link')])}
         self.p = p
         self.mount = kin.Mount(p['cam_x'], p['cam_y'], p['cam_z'], p['cam_yaw'])
         self.ctrl = ServoController(self.mount, p['d_goal'], p['filter_tau'], p['kp'], p['v_max'],
                                     p['a_max'], p['lost_timeout'], p['q_limit'], p['lead_time'],
-                                    p['mode'], p['dist_range'], p['normal_tau'])
+                                    p['mode'], p['dist_range'], p['normal_tau'], p['w_parallel'])
         self.dt = 1.0 / p['rate']
         self.state_t, self.state_q = [], []
         self.marker = None
@@ -192,8 +193,7 @@ class ServoNode(Node):
             nrm.action = Marker.DELETE
         txt = mk(4, Marker.TEXT_VIEW_FACING, (1.0, 1.0, 1.0, 1.0), (0.0, 0.0, 0.025))
         txt.pose.position = Point(x=0.0, y=0.0, z=0.36)
-        txt.text = (f"{info['mode']}  dist={info['dist']:.2f}m" if self.ctrl.mode == 'parallel'
-                    else f"{info['mode']}  d_goal={self.ctrl.d_goal:.2f}m")
+        txt.text = f"{info['mode']}  dist={info['dist']:.2f}m (goal {self.ctrl.d_goal:.2f})"
         self.viz_pub.publish(arr)
 
 

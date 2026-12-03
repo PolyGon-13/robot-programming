@@ -192,6 +192,44 @@ def solve_parallel(m_xy, normal_yaw, mount, q_ref, q_limit=Q_LIMIT, t_range=(0.1
     return np.array([q1[j], fine[j]]), float(e_par[j]), float(t[j])
 
 
+def solve_weighted(m_xy, mount, q_ref, d_goal, normal_yaw=None, w_dist=1.0, w_par=0.3, w_move=0.01,
+                   q_limit=Q_LIMIT, t_range=(0.10, 0.60), step=0.01):
+    """좌우 중앙(필수) + 거리 유지(우선) + 평행(가능한 만큼).
+
+    좌우 중앙과 거리를 둘 다 정확히 맞추면 2자유도를 다 쓰므로 평행에 쓸 자유도가 없다.
+    그래서 q2 를 훑으며 각 q2 에서 q1 으로 좌우 중앙을 정확히 맞추고(center_only), 아래 비용이 최소인 해를 고른다.
+      비용 = w_dist*((t - d_goal)/0.1)^2 + w_par*e_par^2 + w_move*|dq|^2
+    - w_dist 가 크므로 거리 오차가 우선 줄어든다(거리 1 cm = 0.01, 평행 10도 = w_par*0.03).
+    - normal_yaw 가 없거나 w_par=0 이면 순수 거리 유지.
+    - 거리 목표가 작업공간 밖이면 자연스럽게 '중앙 유지 + 가능한 가장 가까운 거리' 가 된다.
+    반환: (q, t, e_par) 또는 None
+    """
+    q_ref = np.asarray(q_ref, dtype=float)
+    use_par = normal_yaw is not None and w_par > 0
+    h_des = (normal_yaw + math.pi) if use_par else 0.0
+
+    def evaluate(q2s):
+        q1, t = center_only_many(m_xy, q2s, mount)
+        with np.errstate(invalid='ignore'):
+            q1 = q_ref[0] + (q1 - q_ref[0] + math.pi) % (2 * math.pi) - math.pi
+            e_par = (q1 + q2s + mount.yaw - h_des + math.pi) % (2 * math.pi) - math.pi
+            cost = w_dist * ((t - d_goal) / 0.1) ** 2 + w_move * ((q1 - q_ref[0]) ** 2 + (q2s - q_ref[1]) ** 2)
+            if use_par:
+                cost = cost + w_par * e_par ** 2
+            bad = np.isnan(t) | (t < t_range[0]) | (t > t_range[1]) | (np.abs(q1) > q_limit)
+        return np.where(bad, np.inf, cost), q1, e_par, t
+
+    grid = np.arange(-q_limit, q_limit + 1e-9, step)
+    cost, q1, e_par, t = evaluate(grid)
+    i = int(np.argmin(cost))
+    if not np.isfinite(cost[i]):
+        return None
+    fine = np.clip(grid[i] + np.linspace(-step, step, 41), -q_limit, q_limit)
+    cost, q1, e_par, t = evaluate(fine)
+    j = int(np.argmin(cost))
+    return np.array([q1[j], fine[j]]), float(t[j]), (float(e_par[j]) if use_par else float('nan'))
+
+
 def normal_yaw_in_base(quat, q, mount, min_horizontal=0.3):
     """마커 법선(앞면 방향)의 base 수평 방향각. 법선이 거의 수직(위/아래)이면 None."""
     n = quat_to_matrix(*quat)[:, 2]            # 광학 좌표계: x 오른쪽, z 앞
