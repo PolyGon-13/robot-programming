@@ -443,3 +443,51 @@ def test_tracker_does_not_learn_a_velocity_from_a_reacquisition_jump():
     tracker.update([0.4, 0.0], 10 / 30 + 0.5)
     assert np.linalg.norm(tracker.v) < 1e-6
     assert tracker.p[0] > 0.3
+
+
+def marker_pose(position, normal_yaw):
+    """Marker 4x4 pose in base: front normal (z) horizontal at normal_yaw, y pointing down."""
+    c, s = math.cos(normal_yaw), math.sin(normal_yaw)
+    t = np.eye(4)
+    t[:3, :3] = np.column_stack([[s, -c, 0.0], [0.0, 0.0, -1.0], [c, s, 0.0]])
+    t[:3, 3] = position
+    return t
+
+
+def run_servo(servo, q, marker, steps=200):
+    from scipy.spatial.transform import Rotation
+    servo.reset(q)
+    for _ in range(steps):
+        rel = np.linalg.inv(sc.camera_transform(q, servo.mount)) @ marker
+        _, info = servo.step(rel[:3, 3], q, Rotation.from_matrix(rel[:3, :3]).as_quat(), dt=DT)
+        q = info['q_ref']
+        assert servo.branch * math.sin(q[1] + servo.alpha) > 0
+    rel = np.linalg.inv(sc.camera_transform(q, servo.mount)) @ marker
+    return sc.marker_errors(rel[:3, 3], Rotation.from_matrix(rel[:3, :3]).as_quat(), servo.d_goal)
+
+
+def test_spread_meets_all_three_goals_when_possible():
+    servo = sc.VisualServo()
+    cam = sc.camera_transform([0.3, 1.2], servo.mount)
+    axis = cam[:3, 2]
+    marker = marker_pose(cam[:3, 3] + sc.D_GOAL * axis, math.atan2(-axis[1], -axis[0]))
+    e_theta, e_d, e_psi = run_servo(servo, np.array([0.0, math.pi / 2]), marker)
+    assert abs(e_theta) < math.radians(1.0)
+    assert abs(e_d) < 0.005
+    assert abs(e_psi) < math.radians(1.0)
+
+
+def worst(e):
+    return max(abs(e[0]) / sc.TOL_CENTRE, abs(e[1]) / sc.TOL_DIST, abs(e[2]) / sc.TOL_PARALLEL)
+
+
+@pytest.mark.parametrize('turn', [-0.2, 0.1, 0.3])
+def test_spread_beats_centre_first_on_a_turned_marker(turn):
+    cam = sc.camera_transform([0.3, 1.2], sc.mount_transform())
+    axis = cam[:3, 2]
+    marker = marker_pose(cam[:3, 3] + sc.D_GOAL * axis, math.atan2(-axis[1], -axis[0]) + turn)
+    plain = run_servo(sc.VisualServo(spread=False), np.array([0.0, math.pi / 2]), marker)
+    mixed = run_servo(sc.VisualServo(), np.array([0.0, math.pi / 2]), marker)
+    assert abs(plain[0]) < math.radians(1.0) and abs(plain[1]) < 0.005
+    assert worst(mixed) < 0.8 * worst(plain)
+    assert abs(mixed[0]) < sc.CENTRE_MAX

@@ -29,13 +29,17 @@ class ServoNode(Node):
             ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', sc.IMAGE_DELAY), ('v_out_max', sc.V_OUT_MAX),
             ('follow_delay', sc.FOLLOW_DELAY), ('follow_limit', sc.FOLLOW_LIMIT), ('follow_time', sc.FOLLOW_TIME),
             ('marker_topic', '/aruco_detector/pose'), ('smooth_tau', sc.SMOOTH_TAU),
-            ('smooth_window', sc.SMOOTH_WINDOW), ('output_taps', list(sc.OUTPUT_TAPS))])
+            ('smooth_window', sc.SMOOTH_WINDOW), ('output_taps', list(sc.OUTPUT_TAPS)),
+            ('spread', True), ('tol_centre_deg', math.degrees(sc.TOL_CENTRE)), ('tol_dist', sc.TOL_DIST),
+            ('tol_parallel_deg', math.degrees(sc.TOL_PARALLEL))])
         v = {x.name: x.value for x in p}
         self.servo = sc.VisualServo(
             d_goal=v['d_goal'], v_max=v['v_max'], a_max=v['a_max'], omega=v['omega'], lag_tau=v['lag_tau'],
             lead_time=v['lead_time'], coast_time=v['coast_time'], deadband=v['deadband'],
             q_min=v['q_min'], q_max=v['q_max'], v_out_max=v['v_out_max'], smooth_tau=v['smooth_tau'],
             smooth_window=v['smooth_window'], output_taps=[int(n) for n in v['output_taps'] if int(n) > 1],
+            spread=v['spread'], tol_centre=math.radians(v['tol_centre_deg']), tol_dist=v['tol_dist'],
+            tol_parallel=math.radians(v['tol_parallel_deg']),
             mount=sc.mount_transform(v['cam_center_y'], v['cam_bottom_z'], v['cam_back_x'],
                                      v['cam_yaw'], v['cam_pitch'], v['cam_roll'], v['camera']))
         self.servo.tracker.tau = v['track_tau']

@@ -36,6 +36,15 @@ TARGET_V_MAX = 0.6
 DEADBAND = 0.003
 BRANCH_MARGIN = 0.05
 D_RANGE = (0.12, 0.80)
+TOL_CENTRE = math.radians(5.0)
+TOL_DIST = 0.02
+TOL_PARALLEL = math.radians(5.0)
+CENTRE_MAX = math.radians(30.0)
+SPREAD_WINDOW = 0.4
+SPREAD_STEP = 0.01
+NORMAL_TAU = 0.15
+NORMAL_GATE = 0.6
+NORMAL_CONFIRM = 5
 
 CAM_BACK_X = 0.0895
 CAM_CENTER_Y = 0.0
@@ -183,6 +192,46 @@ def marker_errors(p_cam, quat_cam=None, d_goal=D_GOAL):
     return e_theta, e_d, e_psi
 
 
+def normal_yaw_in_base(quat_cam, q, mount, min_horizontal=0.3):
+    """Base-frame yaw of the marker front normal, or None if the normal is nearly vertical."""
+    r = quat_to_matrix(*quat_cam)
+    if r is None:
+        return None
+    n = camera_transform(q, mount)[:3, :3] @ r[:, 2]
+    if math.hypot(n[0], n[1]) < min_horizontal:
+        return None
+    return math.atan2(n[1], n[0])
+
+
+class AngleFilter:
+    """Low-pass for an angle; a jump larger than gate is accepted only after confirm samples in a row
+    (planar marker poses sometimes flip to the mirrored solution for a frame or two)."""
+
+    def __init__(self, tau=NORMAL_TAU, gate=NORMAL_GATE, confirm=NORMAL_CONFIRM):
+        self.tau, self.gate, self.confirm = tau, gate, confirm
+        self.reset()
+
+    def reset(self):
+        self.a = None
+        self.t = None
+        self.pending = 0
+
+    def update(self, angle, t):
+        if self.a is None:
+            self.a, self.t, self.pending = angle, t, 0
+            return
+        d = wrap(angle - self.a)
+        if abs(d) > self.gate:
+            self.pending += 1
+            if self.pending >= self.confirm:
+                self.a, self.t, self.pending = angle, t, 0
+            return
+        self.pending = 0
+        k = 1.0 - math.exp(-max(t - self.t, 0.0) / self.tau) if self.tau > 0 else 1.0
+        self.a = wrap(self.a + k * d)
+        self.t = t
+
+
 class MarkerTracker:
     def __init__(self, tau=TRACK_TAU, range_tau=RANGE_TAU, v_max=TARGET_V_MAX, coast_tau=COAST_TAU, reset_gap=1.5):
         self.tau = tau
@@ -320,7 +369,8 @@ class VisualServo:
     def __init__(self, d_goal=D_GOAL, v_max=V_MAX, a_max=A_MAX, omega=OMEGA, lag_tau=LAG_TAU,
                  lead_time=LEAD_TIME, coast_time=COAST_TIME, deadband=DEADBAND,
                  q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX, smooth_tau=SMOOTH_TAU,
-                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS):
+                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS, spread=True, tol_centre=TOL_CENTRE,
+                 tol_dist=TOL_DIST, tol_parallel=TOL_PARALLEL):
         self.d_goal = d_goal
         self.v_max = v_max
         self.a_max = a_max
@@ -343,7 +393,11 @@ class VisualServo:
             raise ValueError('joint 2 limits reach the folded elbow crossing; keep them inside '
                              f'[{-math.pi - self.alpha + BRANCH_LIMIT_MARGIN:.3f}, '
                              f'{math.pi - self.alpha - BRANCH_LIMIT_MARGIN:.3f}] rad')
+        self.spread = spread
+        self.tol_centre, self.tol_dist, self.tol_parallel = tol_centre, tol_dist, tol_parallel
+        self.q_spread = None
         self.tracker = MarkerTracker()
+        self.normal = AngleFilter()
         self.q_cmd = None
         self.q_out = None
         self.qd = np.zeros(2)
@@ -393,6 +447,8 @@ class VisualServo:
         self.qd = np.zeros(2)
         self.branch = 1.0 if math.sin(self.q_cmd[1] + self.alpha) >= 0 else -1.0
         self.tracker.reset()
+        self.normal.reset()
+        self.q_spread = None
         self.t = 0.0
         self.reset_smoothing()
 
@@ -430,6 +486,57 @@ class VisualServo:
                 lo = mid
         return hi, False
 
+    def plane_errors(self, q1, q2, m_xy, normal_yaw):
+        """Centring angle, distance error and parallel error of the camera for joint arrays q1, q2."""
+        o = self.mount[:2, 3]
+        z = self.mount[:2, 2]
+        h = q1 + q2
+        c, s = np.cos(h), np.sin(h)
+        cx = L1 * np.cos(q1) + c * o[0] - s * o[1]
+        cy = L1 * np.sin(q1) + s * o[0] + c * o[1]
+        head = h + math.atan2(z[1], z[0])
+        dx, dy = m_xy[0] - cx, m_xy[1] - cy
+        depth = dx * np.cos(head) + dy * np.sin(head)
+        lateral = dy * np.cos(head) - dx * np.sin(head)
+        e_par = wrap_angle(head - normal_yaw - math.pi) if normal_yaw is not None else np.zeros_like(h)
+        return np.arctan2(lateral, depth), depth - self.d_goal, e_par, depth
+
+    def spread_target(self, m_xy, normal_yaw, seed):
+        """Spread the unavoidable error over centring, distance and parallelism.
+
+        Two joints cannot meet three goals, so minimise
+          (centre/tol_centre)^2 + (dist/tol_dist)^2 + (parallel/tol_parallel)^2 + (|q - q_prev| / 0.5)^2
+        in a +/-SPREAD_WINDOW box around seed (the exact centre + distance IK solution), on the current elbow
+        branch, with the marker kept inside +/-CENTRE_MAX of the image. The proximal last term only damps
+        jumps between nearly equal minima; it does not move a fixed point.
+        Returns (q, (e_centre, e_dist, e_parallel)) or None.
+        """
+        prev = self.q_spread if self.q_spread is not None else seed
+
+        def evaluate(q1, q2):
+            e_c, e_d, e_p, depth = self.plane_errors(q1, q2, m_xy, normal_yaw)
+            cost = ((e_c / self.tol_centre) ** 2 + (e_d / self.tol_dist) ** 2 + (e_p / self.tol_parallel) ** 2
+                    + ((q1 - prev[0]) ** 2 + (q2 - prev[1]) ** 2) / 0.25)
+            bad = ((depth < D_RANGE[0]) | (depth > D_RANGE[1]) | (np.abs(e_c) > CENTRE_MAX)
+                   | (q1 < self.q_min[0]) | (q1 > self.q_max[0]) | (q2 < self.q_min[1]) | (q2 > self.q_max[1])
+                   | (self.branch * np.sin(q2 + self.alpha) < BRANCH_MARGIN))
+            return np.where(bad, np.inf, cost), (e_c, e_d, e_p)
+
+        best = None
+        for centre, half, step in ((seed, SPREAD_WINDOW, SPREAD_STEP), (None, SPREAD_STEP, SPREAD_STEP / 10)):
+            centre = best if centre is None else centre
+            grid = np.arange(-half, half + 1e-9, step)
+            q1, q2 = np.meshgrid(centre[0] + grid, centre[1] + grid)
+            q1, q2 = q1.ravel(), q2.ravel()
+            cost, errs = evaluate(q1, q2)
+            i = int(np.argmin(cost))
+            if not np.isfinite(cost[i]):
+                self.q_spread = None
+                return None
+            best = np.array([q1[i], q2[i]])
+        self.q_spread = best
+        return best, tuple(float(e[i]) for e in errs)
+
     def joint_target(self, m_xy):
         m = np.array([m_xy[0], m_xy[1], self.cam_z, 1.0])
         d_target = self.d_goal
@@ -447,6 +554,11 @@ class VisualServo:
                 return None, 'hold', reachable, d_target
             q_ik = np.array([q1, self.q_cmd[1] + wrap(q2 - self.q_cmd[1])])
             mode = 'joint_limited'
+        if self.spread and mode == 'track':
+            fresh = self.normal.a is not None and self.t - self.normal.t <= self.coast_time
+            res = self.spread_target(m[:2], self.normal.a if fresh else None, q_ik)
+            if res is not None:
+                return res[0], mode, reachable, self.d_goal + res[1][1]
         return q_ik, mode, reachable, d_target
 
     def advance(self, q_target, dt):
@@ -502,6 +614,10 @@ class VisualServo:
                 fresh = self.tracker.p is not None and self.tracker.age(self.t) <= self.tracker.reset_gap
                 ref = self.tracker.predict(self.t, 0.0) if fresh else m[:2]
                 self.tracker.update(m[:2], self.t, ref - cam)
+                if quat_cam is not None:
+                    yaw = normal_yaw_in_base(quat_cam, q_meas, self.mount)
+                    if yaw is not None:
+                        self.normal.update(yaw, self.t)
         q_target = None
         if self.tracker.p is not None:
             age = self.tracker.age(self.t)

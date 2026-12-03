@@ -347,7 +347,7 @@ class RvizViz(Node):
 
     # ---------------- side status panel ----------------
     def publish_status(self):
-        W, H = 460, 400
+        W, H = 460, 430
         img = np.full((H, W, 3), (40, 36, 34), np.uint8)
         font = cv2.FONT_HERSHEY_SIMPLEX
         grey, white = (170, 170, 170), (235, 235, 235)
@@ -375,16 +375,20 @@ class RvizViz(Node):
                 mode = 'lost (coasting)'
             row('mode', mode, bgr(GREEN if mode == 'track' else RED if mode in ('hold', 'lost (coasting)') else YELLOW))
         if marker is not None:
-            _, p, _ = marker
+            _, p, rot = marker
             e_theta, e_d, _ = sc.marker_errors(p, None, self.servo.d_goal)
+            e_psi = math.atan2(rot[0, 2], -rot[2, 2])
             ok_t, ok_d = abs(math.degrees(e_theta)) < 3.0, abs(e_d) < 0.02
             row('marker', f'seen   {np.linalg.norm(p) * 100:.1f} cm', bgr(YELLOW))
             row('bearing error', f'{math.degrees(e_theta):+.1f} deg', bgr(GREEN if ok_t else RED))
             row('distance error', f'{e_d * 100:+.1f} cm', bgr(GREEN if ok_d else RED))
+            row('parallel error', f'{math.degrees(e_psi):+.1f} deg',
+                bgr(GREEN if abs(math.degrees(e_psi)) < 3.0 else RED))
         else:
             row('marker', 'not seen', bgr(RED))
             row('bearing error', '-')
             row('distance error', '-')
+            row('parallel error', '-')
         lo, hi = sc.reach_ring(self.servo.l2, self.servo.alpha, 1.0, self.servo.q_min, self.servo.q_max)
         row('goal / reach', f'{self.servo.d_goal:.2f} m  /  {lo:.2f}-{hi:.2f} m')
         q = self.state_q[-1] if self.state_q else None
