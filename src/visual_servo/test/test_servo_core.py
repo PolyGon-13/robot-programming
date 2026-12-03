@@ -534,3 +534,45 @@ def test_long_tick_gap_is_not_one_big_command_step():
         prev = servo.q_out.copy()
         q_out, _ = servo.step(marker, q, dt=0.5)
         assert np.all(np.abs(q_out - prev) <= sc.V_OUT_MAX * 2 * servo.period + 1e-9)
+
+
+def settled_tracker(view=np.array([0.0, 1.0])):
+    tr = sc.MarkerTracker()
+    for k in range(60):
+        tr.update(np.zeros(2), k / 30, view)
+    return tr
+
+
+def test_single_wild_frame_does_not_move_the_target():
+    tr = settled_tracker()
+    tr.update(np.array([0.03, 0.0]) * 1.5, 60 / 30, np.array([0.0, 1.0]))
+    tr.update(np.zeros(2), 61 / 30, np.array([0.0, 1.0]))
+    assert np.linalg.norm(tr.predict(61 / 30, 0.4)) < 0.001
+    assert tr.rejected == 1
+
+
+def test_a_real_jump_is_accepted_after_it_repeats():
+    tr = settled_tracker()
+    for k in range(60, 75):
+        tr.update(np.array([0.06, 0.0]), k / 30, np.array([0.0, 1.0]))
+    assert tr.rejected == 1                          # only the first frame was held back
+    assert np.linalg.norm(tr.predict(75 / 30, 0.0) - [0.06, 0.0]) < 0.005
+
+
+def test_fast_marker_is_not_rejected():
+    tr = sc.MarkerTracker()
+    for k in range(90):
+        tr.update(np.array([0.5 * k / 30, 0.0]), k / 30)      # 0.5 m/s straight away
+    assert tr.rejected <= 1
+    assert np.allclose(tr.v, [0.5, 0.0], atol=0.03)
+
+
+def test_unrelated_normal_flips_never_confirm():
+    f = sc.AngleFilter()
+    f.update(0.0, 0.0)
+    for k, a in enumerate([2.0, -2.5, 1.2, 3.0, -1.0, 2.2, -2.0]):
+        f.update(a, (k + 1) / 30)
+    assert abs(f.a) < 1e-9
+    for k in range(sc.NORMAL_CONFIRM):                         # a real turn repeats
+        f.update(1.0 + 0.01 * k, (10 + k) / 30)
+    assert f.a == pytest.approx(1.0 + 0.01 * (sc.NORMAL_CONFIRM - 1))

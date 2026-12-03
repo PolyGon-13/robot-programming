@@ -45,6 +45,9 @@ SPREAD_STEP = 0.01
 NORMAL_TAU = 0.15
 NORMAL_GATE = 0.6
 NORMAL_CONFIRM = 5
+NORMAL_AGREE = 0.2       # rad: big-jump candidates must agree with each other to count
+OUTLIER_GATE = 0.03      # m: a marker this far from its prediction is held back as a candidate
+OUTLIER_CONFIRM = 2      # agreeing candidates in a row that make it a real move
 
 CAM_BACK_X = 0.0895
 CAM_CENTER_Y = 0.0
@@ -215,6 +218,7 @@ class AngleFilter:
         self.a = None
         self.t = None
         self.pending = 0
+        self.cand = None
 
     def update(self, angle, t):
         if self.a is None:
@@ -222,7 +226,9 @@ class AngleFilter:
             return
         d = wrap(angle - self.a)
         if abs(d) > self.gate:
-            self.pending += 1
+            agree = self.cand is not None and abs(wrap(angle - self.cand)) <= NORMAL_AGREE
+            self.pending = self.pending + 1 if agree else 1
+            self.cand = angle
             if self.pending >= self.confirm:
                 self.a, self.t, self.pending = angle, t, 0
             return
@@ -240,14 +246,17 @@ class MarkerTracker:
         self.coast_tau = coast_tau
         self.reset_gap = reset_gap
         self.soft_reacquire = True
-        self.p = None
-        self.v = np.zeros(2)
-        self.t = None
+        self.gate = OUTLIER_GATE
+        self.reset()
 
     def reset(self):
         self.p = None
         self.v = np.zeros(2)
         self.t = None
+        self.cand = None
+        self.cand_t = None
+        self.pending = 0
+        self.rejected = 0
 
     def update(self, m_xy, t, view_dir=None):
         m_xy = np.asarray(m_xy, dtype=float)
@@ -260,6 +269,18 @@ class MarkerTracker:
         if dt <= 0:
             return
         reacquired = self.soft_reacquire and dt > REACQUIRE_GAP
+        if not reacquired and self.gate > 0 and np.linalg.norm(m_xy - self.predict(t, 0.0)) > self.gate:
+            # One wild frame must not drag the target (and, through the velocity, the lead) with it;
+            # a marker that really moved shows up at the same new place again.
+            # (the candidate survives accepted frames, so a reading that alternates between two places
+            # is not locked to whichever came first)
+            agree = (self.cand is not None and t - self.cand_t <= REACQUIRE_GAP
+                     and np.linalg.norm(m_xy - self.cand) <= self.gate)
+            self.pending = self.pending + 1 if agree else 1
+            self.cand, self.cand_t = m_xy.copy(), t
+            if self.pending < OUTLIER_CONFIRM:
+                self.rejected += 1
+                return
         if dt > 0.15:
             self.p, self.v = self.predict(t, 0.0), self.v * math.exp(-dt / self.coast_tau)
         else:
