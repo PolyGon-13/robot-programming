@@ -31,7 +31,7 @@ class ServoNode(Node):
             ('follow_delay', sc.FOLLOW_DELAY), ('follow_limit', sc.FOLLOW_LIMIT), ('follow_time', sc.FOLLOW_TIME),
             ('marker_topic', '/aruco_detector/pose_stamped'), ('state_delay', 0.0), ('smooth_tau', sc.SMOOTH_TAU),
             ('smooth_window', sc.SMOOTH_WINDOW), ('output_taps', list(sc.OUTPUT_TAPS)),
-            ('spread', True), ('spread_hysteresis', 0.0), ('tol_centre_deg', math.degrees(sc.TOL_CENTRE)), ('tol_dist', sc.TOL_DIST),
+            ('spread', True), ('spread_hysteresis', 0.0), ('parallel_deadband_deg', math.degrees(sc.PARALLEL_DEADBAND)), ('tol_centre_deg', math.degrees(sc.TOL_CENTRE)), ('tol_dist', sc.TOL_DIST),
             ('tol_parallel_deg', math.degrees(sc.TOL_PARALLEL))])
         v = {x.name: x.value for x in p}
         self.servo = sc.VisualServo(
@@ -39,7 +39,8 @@ class ServoNode(Node):
             lead_time=v['lead_time'], coast_time=v['coast_time'], deadband=v['deadband'],
             q_min=v['q_min'], q_max=v['q_max'], v_out_max=v['v_out_max'], smooth_tau=v['smooth_tau'],
             smooth_window=v['smooth_window'], output_taps=[int(n) for n in v['output_taps'] if int(n) > 1],
-            spread=v['spread'], spread_hysteresis=float(v['spread_hysteresis']), tol_centre=math.radians(v['tol_centre_deg']), tol_dist=v['tol_dist'],
+            spread=v['spread'], spread_hysteresis=float(v['spread_hysteresis']),
+            parallel_deadband=math.radians(v['parallel_deadband_deg']), tol_centre=math.radians(v['tol_centre_deg']), tol_dist=v['tol_dist'],
             tol_parallel=math.radians(v['tol_parallel_deg']),
             mount=sc.mount_transform(v['cam_center_y'], v['cam_bottom_z'], v['cam_back_x'],
                                      v['cam_yaw'], v['cam_pitch'], v['cam_roll'], v['camera']))

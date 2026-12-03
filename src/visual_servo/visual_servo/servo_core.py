@@ -39,6 +39,7 @@ D_RANGE = (0.12, 0.80)
 TOL_CENTRE = math.radians(5.0)
 TOL_DIST = 0.02
 TOL_PARALLEL = math.radians(5.0)
+PARALLEL_DEADBAND = math.radians(2.5)  # marker-normal noise (~0.6 deg std, ~4 deg p2p measured) must not move the arm
 CENTRE_MAX = math.radians(30.0)
 SPREAD_WINDOW = 0.4
 SPREAD_STEP = 0.01
@@ -392,7 +393,7 @@ class VisualServo:
     def __init__(self, d_goal=D_GOAL, v_max=V_MAX, a_max=A_MAX, omega=OMEGA, lag_tau=LAG_TAU,
                  lead_time=LEAD_TIME, coast_time=COAST_TIME, deadband=DEADBAND,
                  q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX, smooth_tau=SMOOTH_TAU,
-                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS, spread=True, spread_hysteresis=0.0,
+                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS, spread=True, spread_hysteresis=0.0, parallel_deadband=PARALLEL_DEADBAND,
                  tol_centre=TOL_CENTRE,
                  tol_dist=TOL_DIST, tol_parallel=TOL_PARALLEL):
         self.d_goal = d_goal
@@ -418,6 +419,7 @@ class VisualServo:
                              f'[{-math.pi - self.alpha + BRANCH_LIMIT_MARGIN:.3f}, '
                              f'{math.pi - self.alpha - BRANCH_LIMIT_MARGIN:.3f}] rad')
         self.spread = spread
+        self.parallel_deadband = parallel_deadband
         self.spread_hysteresis = spread_hysteresis  # <= 0 disables; SPREAD_HYST is a tested value
         self.tol_centre, self.tol_dist, self.tol_parallel = tol_centre, tol_dist, tol_parallel
         self.q_spread = None
@@ -541,7 +543,8 @@ class VisualServo:
 
         def evaluate(q1, q2):
             e_c, e_d, e_p, depth = self.plane_errors(q1, q2, m_xy, normal_yaw, d_ref)
-            cost = ((e_c / self.tol_centre) ** 2 + (e_d / self.tol_dist) ** 2 + (e_p / self.tol_parallel) ** 2
+            e_p_eff = np.maximum(np.abs(e_p) - self.parallel_deadband, 0.0)
+            cost = ((e_c / self.tol_centre) ** 2 + (e_d / self.tol_dist) ** 2 + (e_p_eff / self.tol_parallel) ** 2
                     + ((q1 - prev[0]) ** 2 + (q2 - prev[1]) ** 2) / 0.25)
             bad = ((depth < D_RANGE[0]) | (depth > D_RANGE[1]) | (np.abs(e_c) > CENTRE_MAX)
                    | (q1 < self.q_min[0]) | (q1 > self.q_max[0]) | (q2 < self.q_min[1]) | (q2 > self.q_max[1])

@@ -489,7 +489,8 @@ def test_spread_beats_centre_first_on_a_turned_marker(turn):
     plain = run_servo(sc.VisualServo(spread=False), np.array([0.0, math.pi / 2]), marker)
     mixed = run_servo(sc.VisualServo(), np.array([0.0, math.pi / 2]), marker)
     assert abs(plain[0]) < math.radians(1.0) and abs(plain[1]) < 0.005
-    assert worst(mixed) < 0.8 * worst(plain)
+    # inside every tolerance is good enough: PARALLEL_DEADBAND stops chasing small turns (normal noise)
+    assert worst(mixed) < 1.0 or worst(mixed) < 0.8 * worst(plain)
     assert abs(mixed[0]) < sc.CENTRE_MAX
 
 
@@ -608,3 +609,18 @@ def test_far_turned_marker_does_not_hop_between_compromises():
             worst = max(worst, float(np.abs(q - prev).max()))
         prev = servo.q_cmd = q.copy()
     assert worst < math.radians(5)          # was 28 deg without hysteresis
+
+
+def test_marker_normal_noise_does_not_move_a_facing_target():
+    q = np.array([0.3, 1.2])
+    servo = sc.VisualServo()
+    servo.reset(q)
+    m = marker_ahead(q, sc.D_GOAL)[:2]
+    facing = q[0] + q[1] + math.atan2(servo.mount[1, 2], servo.mount[0, 2]) + math.pi
+    targets = []
+    for noise in np.radians([-2.0, -1.0, 0.0, 1.0, 2.0]):
+        servo.q_spread = None
+        servo.normal.reset()
+        servo.normal.update(facing + noise, servo.t)
+        targets.append(servo.joint_target(m)[0])
+    assert np.ptp(np.array(targets), axis=0).max() < 0.01     # was ~0.1 rad without the deadband

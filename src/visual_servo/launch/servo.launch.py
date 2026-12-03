@@ -12,7 +12,7 @@ from visual_servo.paths import data_dir, repo_root
 def nodes(context):
     value = context.perform_substitution
     params = {}
-    for name in ('v_max', 'a_max', 'image_delay', 'state_delay', 'range_tau', 'lead_time', 'lag_tau', 'spread_hysteresis'):
+    for name in ('v_max', 'a_max', 'image_delay', 'state_delay', 'range_tau', 'lead_time', 'lag_tau', 'spread_hysteresis', 'parallel_deadband_deg'):
         text = value(LaunchConfiguration(name)).strip()
         if text:
             params[name] = float(text)
@@ -46,6 +46,8 @@ def generate_launch_description():
         DeclareLaunchArgument('image_rate', default_value='15', description='Camera images per second sent to Rerun'),
         DeclareLaunchArgument('v_max', default_value='', description='Controller speed limit (rad/s), empty = default'),
         DeclareLaunchArgument('a_max', default_value='', description='Controller acceleration limit, empty = default'),
+        DeclareLaunchArgument('parallel_deadband_deg', default_value='',
+                              description='Parallel error ignored by the spread (deg), empty = default 2.5'),
         DeclareLaunchArgument('spread_hysteresis', default_value='',
                               description='Keep the current compromise unless another is cheaper by this much (2.0 suggested, empty/0 = off)'),
         DeclareLaunchArgument('state_delay', default_value='',
