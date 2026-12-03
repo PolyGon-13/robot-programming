@@ -593,3 +593,18 @@ def test_turned_marker_crossing_the_reach_limit_does_not_jump(far):
             worst = max(worst, float(np.abs(q - prev).max()))
         prev = servo.q_cmd = q.copy()
     assert worst < math.radians(8)          # was ~27 deg when spreading stopped at the limit
+
+
+def test_far_turned_marker_does_not_hop_between_compromises():
+    servo = sc.VisualServo()
+    servo.reset(np.array([0.0, math.pi / 2]))
+    prev, worst = None, 0.0
+    for k in range(400):
+        m = np.array([0.05, 0.30 + 0.25 * math.sin(math.pi * k / 400)])
+        servo.normal.reset()
+        servo.normal.update(math.radians(200), servo.t)      # ~70 deg off the line of sight: two near-equal minima
+        q, _, _, _ = servo.joint_target(m)
+        if prev is not None:
+            worst = max(worst, float(np.abs(q - prev).max()))
+        prev = servo.q_cmd = q.copy()
+    assert worst < math.radians(5)          # was 28 deg without hysteresis

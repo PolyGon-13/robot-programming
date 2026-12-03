@@ -42,6 +42,8 @@ TOL_PARALLEL = math.radians(5.0)
 CENTRE_MAX = math.radians(30.0)
 SPREAD_WINDOW = 0.4
 SPREAD_STEP = 0.01
+SPREAD_HYST = 2.0  # cost units (1 = one tolerance squared) a new basin must win by before we switch
+SPREAD_TRACK = 0.05  # rad: window that follows the current basin from tick to tick
 NORMAL_TAU = 0.15
 NORMAL_GATE = 0.6
 NORMAL_CONFIRM = 5
@@ -544,20 +546,30 @@ class VisualServo:
                    | (self.branch * np.sin(q2 + self.alpha) < BRANCH_MARGIN))
             return np.where(bad, np.inf, cost), (e_c, e_d, e_p)
 
-        best = None
-        for centre, half, step in ((seed, SPREAD_WINDOW, SPREAD_STEP), (None, SPREAD_STEP, SPREAD_STEP / 10)):
-            centre = best if centre is None else centre
-            grid = np.arange(-half, half + 1e-9, step)
-            q1, q2 = np.meshgrid(centre[0] + grid, centre[1] + grid)
-            q1, q2 = q1.ravel(), q2.ravel()
-            cost, errs = evaluate(q1, q2)
-            i = int(np.argmin(cost))
-            if not np.isfinite(cost[i]):
-                self.q_spread = None
-                return None
-            best = np.array([q1[i], q2[i]])
-        self.q_spread = best
-        return best, tuple(float(e[i]) for e in errs)
+        def search(centre, half, step):
+            for h, st in ((half, step), (step, step / 10)):
+                grid = np.arange(-h, h + 1e-9, st)
+                q1, q2 = np.meshgrid(centre[0] + grid, centre[1] + grid)
+                q1, q2 = q1.ravel(), q2.ravel()
+                cost, errs = evaluate(q1, q2)
+                i = int(np.argmin(cost))
+                if not np.isfinite(cost[i]):
+                    return None
+                centre = np.array([q1[i], q2[i]])
+            return centre, float(cost[i]), tuple(float(e[i]) for e in errs)
+
+        best = search(seed, SPREAD_WINDOW, SPREAD_STEP)
+        if self.q_spread is not None:
+            # Hysteresis: when two compromises are nearly as good (marker turned far from the line of
+            # sight), stay in the current one instead of hopping between them.
+            kept = search(self.q_spread, SPREAD_TRACK, SPREAD_STEP / 2)
+            if kept is not None and (best is None or kept[1] <= best[1] + SPREAD_HYST):
+                best = kept
+        if best is None:
+            self.q_spread = None
+            return None
+        self.q_spread = best[0]
+        return best[0], best[2]
 
     def joint_target(self, m_xy):
         m = np.array([m_xy[0], m_xy[1], self.cam_z, 1.0])
