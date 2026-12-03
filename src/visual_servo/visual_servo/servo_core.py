@@ -508,7 +508,7 @@ class VisualServo:
                 lo = mid
         return hi, False
 
-    def plane_errors(self, q1, q2, m_xy, normal_yaw):
+    def plane_errors(self, q1, q2, m_xy, normal_yaw, d_ref=None):
         """Centring angle, distance error and parallel error of the camera for joint arrays q1, q2."""
         o = self.mount[:2, 3]
         z = self.mount[:2, 2]
@@ -521,9 +521,9 @@ class VisualServo:
         depth = dx * np.cos(head) + dy * np.sin(head)
         lateral = dy * np.cos(head) - dx * np.sin(head)
         e_par = wrap_angle(head - normal_yaw - math.pi) if normal_yaw is not None else np.zeros_like(h)
-        return np.arctan2(lateral, depth), depth - self.d_goal, e_par, depth
+        return np.arctan2(lateral, depth), depth - (self.d_goal if d_ref is None else d_ref), e_par, depth
 
-    def spread_target(self, m_xy, normal_yaw, seed):
+    def spread_target(self, m_xy, normal_yaw, seed, d_ref=None):
         """Spread the unavoidable error over centring, distance and parallelism.
 
         Two joints cannot meet three goals, so minimise
@@ -536,7 +536,7 @@ class VisualServo:
         prev = self.q_spread if self.q_spread is not None else seed
 
         def evaluate(q1, q2):
-            e_c, e_d, e_p, depth = self.plane_errors(q1, q2, m_xy, normal_yaw)
+            e_c, e_d, e_p, depth = self.plane_errors(q1, q2, m_xy, normal_yaw, d_ref)
             cost = ((e_c / self.tol_centre) ** 2 + (e_d / self.tol_dist) ** 2 + (e_p / self.tol_parallel) ** 2
                     + ((q1 - prev[0]) ** 2 + (q2 - prev[1]) ** 2) / 0.25)
             bad = ((depth < D_RANGE[0]) | (depth > D_RANGE[1]) | (np.abs(e_c) > CENTRE_MAX)
@@ -576,11 +576,12 @@ class VisualServo:
                 return None, 'hold', reachable, d_target
             q_ik = np.array([q1, self.q_cmd[1] + wrap(q2 - self.q_cmd[1])])
             mode = 'joint_limited'
-        if self.spread and mode == 'track':
+        if self.spread:  # every mode: one cost on both sides of a reach/joint boundary, no jump at the switch
             fresh = self.normal.a is not None and self.t - self.normal.t <= self.coast_time
-            res = self.spread_target(m[:2], self.normal.a if fresh else None, q_ik)
+            # distance error is measured to the reachable distance, which equals d_goal at the boundary
+            res = self.spread_target(m[:2], self.normal.a if fresh else None, q_ik, d_target)
             if res is not None:
-                return res[0], mode, reachable, self.d_goal + res[1][1]
+                return res[0], mode, reachable, d_target + res[1][1]
         return q_ik, mode, reachable, d_target
 
     def advance(self, q_target, dt):

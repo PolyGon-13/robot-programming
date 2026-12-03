@@ -576,3 +576,20 @@ def test_unrelated_normal_flips_never_confirm():
     for k in range(sc.NORMAL_CONFIRM):                         # a real turn repeats
         f.update(1.0 + 0.01 * k, (10 + k) / 30)
     assert f.a == pytest.approx(1.0 + 0.01 * (sc.NORMAL_CONFIRM - 1))
+
+
+@pytest.mark.parametrize('far', [True, False])
+def test_turned_marker_crossing_the_reach_limit_does_not_jump(far):
+    servo = sc.VisualServo()
+    servo.reset(np.array([0.0, math.pi / 2]))
+    prev, worst = None, 0.0
+    for k in range(400):
+        s = math.sin(math.pi * k / 400)
+        m = np.array([0.05, 0.30 + 0.25 * s if far else 0.25 - 0.13 * s])
+        servo.normal.reset()
+        servo.normal.update(math.atan2(-m[1], -m[0]) + math.radians(20), servo.t)
+        q, _, _, _ = servo.joint_target(m)
+        if prev is not None:
+            worst = max(worst, float(np.abs(q - prev).max()))
+        prev = servo.q_cmd = q.copy()
+    assert worst < math.radians(8)          # was ~27 deg when spreading stopped at the limit
