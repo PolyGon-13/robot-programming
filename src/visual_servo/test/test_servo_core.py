@@ -596,7 +596,7 @@ def test_turned_marker_crossing_the_reach_limit_does_not_jump(far):
 
 
 def test_far_turned_marker_does_not_hop_between_compromises():
-    servo = sc.VisualServo()
+    servo = sc.VisualServo(spread_hysteresis=sc.SPREAD_HYST)
     servo.reset(np.array([0.0, math.pi / 2]))
     prev, worst = None, 0.0
     for k in range(400):

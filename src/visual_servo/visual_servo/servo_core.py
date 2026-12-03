@@ -42,7 +42,7 @@ TOL_PARALLEL = math.radians(5.0)
 CENTRE_MAX = math.radians(30.0)
 SPREAD_WINDOW = 0.4
 SPREAD_STEP = 0.01
-SPREAD_HYST = 2.0  # cost units (1 = one tolerance squared) a new basin must win by before we switch
+SPREAD_HYST = 2.0  # suggested hysteresis (off by default): cost units (1 = one tolerance squared) a new basin must win by before we switch
 SPREAD_TRACK = 0.05  # rad: window that follows the current basin from tick to tick
 NORMAL_TAU = 0.15
 NORMAL_GATE = 0.6
@@ -392,7 +392,8 @@ class VisualServo:
     def __init__(self, d_goal=D_GOAL, v_max=V_MAX, a_max=A_MAX, omega=OMEGA, lag_tau=LAG_TAU,
                  lead_time=LEAD_TIME, coast_time=COAST_TIME, deadband=DEADBAND,
                  q_min=Q_MIN, q_max=Q_MAX, mount=None, v_out_max=V_OUT_MAX, smooth_tau=SMOOTH_TAU,
-                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS, spread=True, tol_centre=TOL_CENTRE,
+                 smooth_window=SMOOTH_WINDOW, output_taps=OUTPUT_TAPS, spread=True, spread_hysteresis=0.0,
+                 tol_centre=TOL_CENTRE,
                  tol_dist=TOL_DIST, tol_parallel=TOL_PARALLEL):
         self.d_goal = d_goal
         self.v_max = v_max
@@ -417,6 +418,7 @@ class VisualServo:
                              f'[{-math.pi - self.alpha + BRANCH_LIMIT_MARGIN:.3f}, '
                              f'{math.pi - self.alpha - BRANCH_LIMIT_MARGIN:.3f}] rad')
         self.spread = spread
+        self.spread_hysteresis = spread_hysteresis  # <= 0 disables; SPREAD_HYST is a tested value
         self.tol_centre, self.tol_dist, self.tol_parallel = tol_centre, tol_dist, tol_parallel
         self.q_spread = None
         self.tracker = MarkerTracker()
@@ -559,11 +561,11 @@ class VisualServo:
             return centre, float(cost[i]), tuple(float(e[i]) for e in errs)
 
         best = search(seed, SPREAD_WINDOW, SPREAD_STEP)
-        if self.q_spread is not None:
+        if self.q_spread is not None and self.spread_hysteresis > 0:
             # Hysteresis: when two compromises are nearly as good (marker turned far from the line of
             # sight), stay in the current one instead of hopping between them.
             kept = search(self.q_spread, SPREAD_TRACK, SPREAD_STEP / 2)
-            if kept is not None and (best is None or kept[1] <= best[1] + SPREAD_HYST):
+            if kept is not None and (best is None or kept[1] <= best[1] + self.spread_hysteresis):
                 best = kept
         if best is None:
             self.q_spread = None
