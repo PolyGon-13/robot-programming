@@ -5,7 +5,7 @@ import time
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from std_msgs.msg import Float64MultiArray
 from twolink_msgs.msg import CMD, XYpos
@@ -14,6 +14,7 @@ from visual_servo import servo_core as sc
 
 MODES = ['track', 'distance_limited', 'joint_limited', 'hold']
 BOARD_WAIT = 3.0
+MAX_IMAGE_AGE = 0.3  # a capture stamp older than this (or in the future) is treated as unusable
 
 
 class ServoNode(Node):
@@ -28,7 +29,7 @@ class ServoNode(Node):
             ('cam_yaw', sc.CAM_YAW), ('cam_pitch', 0.0), ('cam_roll', 0.0), ('camera', sc.CAMERA),
             ('rate', sc.VisualServo.CONTROL_RATE), ('image_delay', sc.IMAGE_DELAY), ('v_out_max', sc.V_OUT_MAX),
             ('follow_delay', sc.FOLLOW_DELAY), ('follow_limit', sc.FOLLOW_LIMIT), ('follow_time', sc.FOLLOW_TIME),
-            ('marker_topic', '/aruco_detector/pose'), ('smooth_tau', sc.SMOOTH_TAU),
+            ('marker_topic', '/aruco_detector/pose_stamped'), ('state_delay', 0.0), ('smooth_tau', sc.SMOOTH_TAU),
             ('smooth_window', sc.SMOOTH_WINDOW), ('output_taps', list(sc.OUTPUT_TAPS)),
             ('spread', True), ('tol_centre_deg', math.degrees(sc.TOL_CENTRE)), ('tol_dist', sc.TOL_DIST),
             ('tol_parallel_deg', math.degrees(sc.TOL_PARALLEL))])
@@ -45,8 +46,13 @@ class ServoNode(Node):
         self.servo.tracker.tau = v['track_tau']
         self.servo.tracker.range_tau = v['range_tau']
         self.ring = sc.reach_ring(self.servo.l2, self.servo.alpha, 1.0, self.servo.q_min, self.servo.q_max)
-        self.image_delay = v['image_delay']
+        self.image_delay = v['image_delay']  # fallback only: used when a marker has no usable capture stamp
+        self.state_delay = v['state_delay']  # joint feedback latency (serial); measure on the robot
         self.dt = 1.0 / v['rate']
+        self.servo.period = self.dt
+        self.last_tick = None
+        self.stamp_fallbacks = 0
+        self.ages, self.ticks, self.last_report = [], [], None
         self.state_t = []
         self.state_q = []
         self.markers = []
@@ -59,7 +65,7 @@ class ServoNode(Node):
         self.cmd_pub = self.create_publisher(CMD, 'des_value', 10)
         self.debug_pub = self.create_publisher(Float64MultiArray, 'visual_servo/debug', 10)
         self.create_subscription(XYpos, 'robot_state', self.on_state, 50)
-        self.create_subscription(Pose, v['marker_topic'], self.on_marker, 10)
+        self.create_subscription(PoseStamped, v['marker_topic'], self.on_marker, 10)
         self.board = None
         self.turns = None
         self.last_raw = None
@@ -111,14 +117,25 @@ class ServoNode(Node):
             del self.state_t[:cutoff], self.state_q[:cutoff]
 
     def on_marker(self, msg):
-        values = (msg.position.x, msg.position.y, msg.position.z,
-                  msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w)
+        now = time.monotonic()
+        pose = msg.pose
+        values = (pose.position.x, pose.position.y, pose.position.z,
+                  pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w)
         if not all(math.isfinite(x) for x in values):
             self.get_logger().warning('Ignoring a marker pose that is not finite', throttle_duration_sec=2.0)
             return
-        self.markers.append((time.monotonic(),
-                             (msg.position.x, msg.position.y, msg.position.z),
-                             (msg.orientation.x, msg.orientation.y, msg.orientation.z, msg.orientation.w)))
+        # The header carries the capture time on the ROS clock; turn it into an age so it can be
+        # compared with time.monotonic() without mixing clock domains.
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        age = self.get_clock().now().nanoseconds * 1e-9 - stamp
+        if not (stamp > 0 and 0.0 <= age <= MAX_IMAGE_AGE):
+            age = self.image_delay
+            self.stamp_fallbacks += 1
+            self.get_logger().warning('Marker capture stamp unusable: using arrival - image_delay',
+                                      throttle_duration_sec=5.0)
+        self.markers.append((now - age,
+                             (pose.position.x, pose.position.y, pose.position.z),
+                             (pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w)))
 
     def q_at(self, t):
         i = bisect.bisect_left(self.state_t, t)
@@ -160,6 +177,8 @@ class ServoNode(Node):
             self.markers.clear()
             return
         now = time.monotonic()
+        dt = self.dt if self.last_tick is None else now - self.last_tick
+        self.last_tick = now
         if now - self.state_t[-1] > 1.0:
             self.get_logger().warning('/robot_state stale for more than 1 s; not commanding', throttle_duration_sec=2.0)
             self.markers.clear()
@@ -167,7 +186,7 @@ class ServoNode(Node):
                 self.started = False
                 self.stale = True
             return
-        marker = self.markers[-1] if self.markers else None
+        marker = max(self.markers, key=lambda m: m[0]) if self.markers else None  # newest capture
         self.markers.clear()
         if self.count_publishers('des_value') > 1:
             if self.started:
@@ -188,10 +207,13 @@ class ServoNode(Node):
             self.started = True
             self.get_logger().info('Marker received: servo started.')
         if marker is not None:
-            t_marker, p_cam, quat = marker
-            q_cmd, info = self.servo.step(p_cam, self.q_at(t_marker - self.image_delay), quat, dt=self.dt)
+            t_capture, p_cam, quat = marker
+            image_age = now - t_capture
+            q_cmd, info = self.servo.step(p_cam, self.q_at(t_capture + self.state_delay), quat, dt=dt,
+                                          age=image_age)
         else:
-            q_cmd, info = self.servo.step(None, np.array(self.state_q[-1]), dt=self.dt)
+            image_age = math.nan
+            q_cmd, info = self.servo.step(None, np.array(self.state_q[-1]), dt=dt)
         if not np.all(np.isfinite(q_cmd)):
             self.stop('the controller produced a command that is not finite')
             return
@@ -209,7 +231,9 @@ class ServoNode(Node):
             float(bool(info['reachable'])), float(bool(info['inside_limits'])),
             float(MODES.index(info['mode'])), info['d_target'],
             float(info['seen']), float(info['lost']), target[0], target[1],
-            info['q_ref'][0], info['q_ref'][1]]))
+            info['q_ref'][0], info['q_ref'][1],
+            image_age, dt, float(self.stamp_fallbacks)]))  # appended: timing diagnostics
+        self.report_timing(now, image_age, dt)
         if info['mode'] != self.last_mode or info['lost'] != self.last_lost:
             text = {'track': 'Tracking.',
                     'distance_limited': 'Distance goal not reachable: centring only, holding the nearest distance.',
@@ -219,6 +243,21 @@ class ServoNode(Node):
                 text = 'Marker lost: staying on its last predicted position.'
             self.get_logger().info(text)
             self.last_mode, self.last_lost = info['mode'], info['lost']
+
+    def report_timing(self, now, image_age, dt):
+        if math.isfinite(image_age):
+            self.ages.append(image_age)
+        self.ticks.append(dt)
+        if self.last_report is None:
+            self.last_report = now
+        if now - self.last_report < 5.0:
+            return
+        a = np.percentile(self.ages, [50, 95]) * 1e3 if self.ages else [math.nan] * 2
+        k = np.array(self.ticks)
+        self.get_logger().info(
+            f'timing 5 s: image age at use p50 {a[0]:.0f} / p95 {a[1]:.0f} ms ({len(self.ages)} frames), '
+            f'tick {1e3 * k.mean():.1f} ms avg, {1e3 * k.max():.0f} ms max, stamp fallbacks {self.stamp_fallbacks}')
+        self.ages, self.ticks, self.last_report = [], [], now
 
 
 def main(args=None):

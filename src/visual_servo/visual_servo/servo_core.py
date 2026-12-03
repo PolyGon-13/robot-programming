@@ -403,6 +403,7 @@ class VisualServo:
         self.qd = np.zeros(2)
         self.branch = 1.0
         self.t = 0.0
+        self.period = 1.0 / self.CONTROL_RATE  # nominal tick; the node sets it from its rate
         self.reset_smoothing()
 
     def reset_smoothing(self):
@@ -588,7 +589,8 @@ class VisualServo:
                 v = 0.0
             self.q_cmd[j], self.qd[j] = q, v
 
-    def step(self, p_cam, q_meas, quat_cam=None, dt=0.1):
+    def step(self, p_cam, q_meas, quat_cam=None, dt=0.1, age=0.0):
+        """dt: real time since the previous step. age: how long before this step the image was captured."""
         q_meas = np.asarray(q_meas, dtype=float)
         q_ok = bool(np.all(np.isfinite(q_meas)))
         if self.q_cmd is None:
@@ -602,6 +604,8 @@ class VisualServo:
         if quat_cam is not None and not np.all(np.isfinite(np.asarray(quat_cam, dtype=float))):
             quat_cam = None
         self.t += dt
+        t_obs = self.t - max(float(age), 0.0) if math.isfinite(age) else self.t
+        dt = min(dt, 2 * self.period)  # a long scheduling gap must not become one big command step
         info = {'held': True, 'mode': 'hold', 'seen': p_cam is not None, 'lost': True, 'reachable': None,
                 'inside_limits': None, 'q_ik': None, 'marker_base': None, 'target': None, 'd_target': float('nan'),
                 'e_theta': float('nan'), 'e_d': float('nan'), 'e_psi': float('nan')}
@@ -611,18 +615,18 @@ class VisualServo:
                 m = self.marker_in_base(p_cam, q_meas)
                 info['marker_base'] = m
                 cam = camera_transform(q_meas, self.mount)[:2, 3]
-                fresh = self.tracker.p is not None and self.tracker.age(self.t) <= self.tracker.reset_gap
-                ref = self.tracker.predict(self.t, 0.0) if fresh else m[:2]
-                self.tracker.update(m[:2], self.t, ref - cam)
+                fresh = self.tracker.p is not None and self.tracker.age(t_obs) <= self.tracker.reset_gap
+                ref = self.tracker.predict(t_obs, 0.0) if fresh else m[:2]
+                self.tracker.update(m[:2], t_obs, ref - cam)
                 if quat_cam is not None:
                     yaw = normal_yaw_in_base(quat_cam, q_meas, self.mount)
                     if yaw is not None:
-                        self.normal.update(yaw, self.t)
+                        self.normal.update(yaw, t_obs)
         q_target = None
         if self.tracker.p is not None:
             age = self.tracker.age(self.t)
             info['lost'] = age > self.coast_time
-            lead = self.lead_time + self.output_delay(dt)
+            lead = self.lead_time + self.output_delay(self.period)
             target = self.tracker.predict(self.t, lead if age <= self.coast_time else 0.0)
             if info['lost']:
                 target = self.tracker.predict(self.tracker.t + self.coast_time, 0.0)

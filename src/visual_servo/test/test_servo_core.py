@@ -491,3 +491,46 @@ def test_spread_beats_centre_first_on_a_turned_marker(turn):
     assert abs(plain[0]) < math.radians(1.0) and abs(plain[1]) < 0.005
     assert worst(mixed) < 0.8 * worst(plain)
     assert abs(mixed[0]) < sc.CENTRE_MAX
+
+
+def moving_marker_run(ticks, age, steps=150, v=np.array([0.0, 0.05])):
+    """Marker moving at v [m/s] in front of a fixed arm; images arrive `age` s after capture."""
+    servo = sc.VisualServo()
+    q = np.array([0.0, math.pi / 2])
+    servo.reset(q)
+    servo.advance = lambda q_target, dt: None          # keep the arm still: isolate the estimator
+    start = marker_ahead(q, sc.D_GOAL)
+    cam = sc.camera_transform(q, servo.mount)
+    t = 0.0
+    for i in range(steps):
+        dt = ticks[i % len(ticks)]
+        t += dt
+        p_base = np.append(start[:2] + v * (t - age), start[2])
+        p_cam = (np.linalg.inv(cam) @ np.append(p_base, 1.0))[:3]
+        servo.step(p_cam, q, dt=dt, age=age)
+    return servo.tracker.v
+
+
+def test_slow_or_irregular_ticks_do_not_bias_marker_velocity():
+    for ticks in ([0.050], [0.020, 0.047]):           # 20 Hz timer would read 75 mm/s with a fixed dt
+        assert np.allclose(moving_marker_run(ticks, age=0.0), [0.0, 0.05], atol=0.002)
+
+
+def test_delayed_images_are_placed_at_capture_time():
+    servo = sc.VisualServo()
+    q = np.array([0.0, math.pi / 2])
+    servo.reset(q)
+    servo.step(np.array([0.0, 0.0, sc.D_GOAL]), q, dt=0.033, age=0.05)
+    assert servo.tracker.t == pytest.approx(servo.t - 0.05)
+    assert np.allclose(moving_marker_run([0.033], age=0.05), [0.0, 0.05], atol=0.005)
+
+
+def test_long_tick_gap_is_not_one_big_command_step():
+    servo = sc.VisualServo()
+    q = np.array([0.0, math.pi / 2])
+    servo.reset(q)
+    marker = np.array([0.15, 0.0, sc.D_GOAL])
+    for _ in range(5):
+        prev = servo.q_out.copy()
+        q_out, _ = servo.step(marker, q, dt=0.5)
+        assert np.all(np.abs(q_out - prev) <= sc.V_OUT_MAX * 2 * servo.period + 1e-9)
