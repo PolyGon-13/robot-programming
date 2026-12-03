@@ -99,7 +99,8 @@ def report(obj, corner_list, size, factory, out_dir, square):
         fk = factory[0]
         lines += ['', f'ours (k1k2) vs factory: fx {100 * (k[0, 0] / fk[0, 0] - 1):+.2f} %, fy {100 * (k[1, 1] / fk[1, 1] - 1):+.2f} %, '
                       f'cx {k[0, 2] - fk[0, 2]:+.1f} px, cy {k[1, 2] - fk[1, 2]:+.1f} px. '
-                      'A focal length error of 1 % is a distance error of 1 %; 1 px of cx is about 0.09 deg of centring.']
+                      f'A focal length error of 1 % is a distance error of 1 %; 1 px of cx is about '
+                      f'{np.degrees(np.arctan(1 / fk[0, 0])):.2f} deg of centring.']
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, 'report.md'), 'w') as f:
         f.write('\n'.join(lines) + '\n')

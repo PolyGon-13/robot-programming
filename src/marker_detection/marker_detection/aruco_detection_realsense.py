@@ -58,7 +58,15 @@ class ArucoDetectorNode_Realsense(Node):
             D = np.array(msg.d, dtype=np.float64)
             self.camera_matrix = K
             self.dist_coeffs = D
-            self.get_logger().info('CameraInfo OK ~~')
+            P = np.array(msg.p).reshape(3, 4)[:, :3]
+            # K/D describe raw pixels, P the rectified ones; on image_rect_raw they must agree (D = 0)
+            self.get_logger().info(
+                f'CameraInfo OK: {msg.width}x{msg.height}, model {msg.distortion_model!r}, fx {K[0, 0]:.2f} '
+                f'cx {K[0, 2]:.2f} cy {K[1, 2]:.2f}, max|K-P| {np.abs(K - P).max():.3f}, max|D| '
+                f'{np.abs(D).max() if D.size else 0.0:.4f}')
+            if np.abs(K - P).max() > 0.5 or (D.size and np.abs(D).max() > 1e-6):
+                self.get_logger().warning('CameraInfo K differs from P or D is non-zero: check which one '
+                                          'matches the subscribed image before trusting distances.')
 
 
     def image_callback(self, msg):
