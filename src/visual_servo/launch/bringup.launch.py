@@ -67,6 +67,7 @@ def camera_nodes(context):
         Node(package='marker_detection', executable='detection_realsense', output='screen',
              parameters=[{'camera': camera,
                           'marker_id': ParameterValue(LaunchConfiguration('marker_id'), value_type=int),
+                          'marker_length': ParameterValue(LaunchConfiguration('marker_length'), value_type=float),
                           'view': ParameterValue(LaunchConfiguration('view'), value_type=bool)}]),
     ]
 
@@ -152,6 +153,8 @@ def generate_launch_description():
                               description='RealSense colour stream width,height,fps (848 wide = full horizontal view)'),
         DeclareLaunchArgument('view', default_value='false',
                               description='Show the camera image with the detected marker in a window'),
+        DeclareLaunchArgument('marker_length', default_value='0.06',
+                              description='Measured side of the printed black marker square [m]'),
         DeclareLaunchArgument('marker_id', default_value='-1',
                               description='ArUco id to follow (-1 = the only marker in view)'),
         OpaqueFunction(function=robot_actions),

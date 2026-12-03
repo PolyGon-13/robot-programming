@@ -1,7 +1,8 @@
 import cv2
 import numpy as np
 
-AMBIGUITY_RATIO = 2.0
+MARKER_LENGTH = 0.06  # printed black square side [m]; measure the real print and set marker_length
+AMBIGUITY_RATIO = 1.2  # tuned at 0.2-0.6 m in simulation; 2.0 let history override correct close-range picks
 HISTORY_TIME = 0.5
 BORDER_PX = 3.0
 MAX_REPROJECTION_PX = 3.0
@@ -83,22 +84,21 @@ class PoseSolver:
         for i in range(n):
             r, t = np.asarray(rvecs[i], dtype=float).reshape(3), np.asarray(tvecs[i], dtype=float).reshape(3)
             e = float(np.asarray(errs).reshape(-1)[i])
-            if np.all(np.isfinite(r)) and np.all(np.isfinite(t)) and np.isfinite(e) and t[2] > 0:
+            if (np.all(np.isfinite(r)) and np.all(np.isfinite(t)) and np.isfinite(e) and t[2] > 0
+                    and e <= self.max_reprojection):
                 cands.append((e, r, t))
         if not cands:
             return None
         cands.sort(key=lambda c: c[0])
         best = cands[0]
         fresh = (self.normal is not None
-                 and (stamp is None or self.stamp is None or abs(stamp - self.stamp) <= self.history_time))
+                 and (stamp is None or self.stamp is None or 0.0 <= stamp - self.stamp <= self.history_time))
         ambiguous = len(cands) > 1 and cands[1][0] < self.ambiguity_ratio * max(cands[0][0], 1e-3)
         if ambiguous and fresh:
             other = cands[1]
             if float(self.normal @ normal_of(other[1])) > float(self.normal @ normal_of(best[1])):
                 best = other
                 self.flips_avoided += 1
-        if best[0] > self.max_reprojection:
-            return None
         self.normal = normal_of(best[1])
         self.stamp = stamp
         return best[1], best[2], best[0], ambiguous

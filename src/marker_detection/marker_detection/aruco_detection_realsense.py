@@ -29,7 +29,7 @@ class ArucoDetectorNode_Realsense(Node):
         # 아루코 설정
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50) # 마커 사전 선택 (4x4, 50개)
         self.aruco_params = mp.detector_parameters()
-        self.marker_length = 0.06 # 마커 한 변 길이 (m)
+        self.marker_length = float(self.declare_parameter('marker_length', mp.MARKER_LENGTH).value)  # 마커 검은 사각형 한 변 (m)
         self.marker_id = int(self.declare_parameter('marker_id', -1).value)
         self.view = bool(self.declare_parameter('view', False).value)
         self.frame_times = []

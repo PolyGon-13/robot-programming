@@ -106,8 +106,11 @@ def test_ambiguous_view_keeps_the_previous_side():
         plain.append(mp.normal_of(one[0])[0])
         tracked.append(mp.normal_of(out[0])[0])
     plain, tracked = np.sign(plain), np.sign(tracked)
+    truth = np.sign(mp.normal_of(facing(0.0, 0.12))[0])
+    assert np.mean(tracked == truth) > 0.9          # few flips is only good if it is the right side
     assert np.sum(plain[1:] != plain[:-1]) > 5
-    assert np.sum(tracked[1:] != tracked[:-1]) < np.sum(plain[1:] != plain[:-1]) / 3
+    # AMBIGUITY_RATIO 1.2 favours 0.2 m accuracy over far-range flip suppression (was < plain / 3 at 2.0)
+    assert np.sum(tracked[1:] != tracked[:-1]) < 0.8 * np.sum(plain[1:] != plain[:-1])
     assert solver.flips_avoided > 0
 
 
@@ -135,3 +138,36 @@ def test_quaternion_matches_rotation():
                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
     assert np.allclose(rot, cv2.Rodrigues(rvec)[0], atol=1e-9)
     assert np.allclose(mp.rvec_to_quat(np.zeros(3)), [0, 0, 0, 1])
+
+
+def ambiguous_view(seed):
+    """Noisy near-frontal corners whose two IPPE candidates are within the ambiguity ratio."""
+    rng = np.random.default_rng(seed)
+    obj = mp.object_points(LENGTH)
+    for _ in range(500):
+        pts, _ = cv2.projectPoints(obj, facing(0.0, 0.05), np.array([0.0, 0.0, 0.6]), K, D)
+        pts = pts.reshape(4, 2) + rng.normal(0, 0.4, (4, 2))
+        _, rvecs, _, errs = cv2.solvePnPGeneric(obj, pts.reshape(4, 1, 2).astype(np.float64), K, D,
+                                                flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        e = np.asarray(errs).reshape(-1)
+        order = np.argsort(e)
+        if len(e) > 1 and e[order[0]] < e[order[1]] < mp.AMBIGUITY_RATIO * e[order[0]]:
+            return pts, rvecs[order[0]], rvecs[order[1]], e[order[0]], e[order[1]]
+    raise AssertionError('no ambiguous view found')
+
+
+def test_history_does_not_drop_a_frame_whose_best_candidate_passes():
+    pts, r_best, r_other, e_best, e_other = ambiguous_view(3)
+    solver = mp.PoseSolver(LENGTH, max_reprojection=(e_best + e_other) / 2)
+    solver.normal, solver.stamp = mp.normal_of(r_other), 0.0   # history prefers the failing candidate
+    out = solver.solve(pts, K, D, stamp=0.03)
+    assert out is not None
+    assert float(mp.normal_of(out[0]) @ mp.normal_of(r_best)) > 0.999
+
+
+def test_history_from_the_future_is_not_used():
+    pts, r_best, r_other, _, _ = ambiguous_view(4)
+    solver = mp.PoseSolver(LENGTH)
+    solver.normal, solver.stamp = mp.normal_of(r_other), 1.0
+    out = solver.solve(pts, K, D, stamp=0.9)                    # older than the history
+    assert float(mp.normal_of(out[0]) @ mp.normal_of(r_best)) > 0.999
