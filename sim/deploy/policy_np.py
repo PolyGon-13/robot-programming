@@ -6,6 +6,7 @@ class NumpyPolicy:
         d = np.load(path)
         self.d_goal = float(d["d_goal"]) if "d_goal" in d else 0.30
         self.max_dq = float(d["max_dq"]) if "max_dq" in d else 0.1
+        self.obs_history = int(d["obs_history"]) if "obs_history" in d else 1
         self.q_min = d["q_min"].astype(np.float64) if "q_min" in d else np.array([-1.57, -2.5])
         self.q_max = d["q_max"].astype(np.float64) if "q_max" in d else np.array([1.57, 2.5])
         self.mean = d["obs_mean"].astype(np.float64)

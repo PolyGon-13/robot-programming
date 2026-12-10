@@ -11,6 +11,7 @@ def run(script: str) -> None:
     sys.path.insert(0, SIM_DIR)
     sys.path.insert(0, ISAACLAB_RSL_RL)
     importlib.import_module("twolink_rl")
+    importlib.import_module("twolink_rl.caps").install()
 
     if "--task" not in sys.argv:
         sys.argv += ["--task", "Twolink-MarkerTrack-v0"]

@@ -8,7 +8,13 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "src", "visual_servo", "visual_servo"))
+import importlib.util
+
 import servo_core as sc
+
+_spec = importlib.util.spec_from_file_location("measured", os.path.join(REPO, "sim", "twolink_rl", "measured.py"))
+ms = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ms)
 
 
 def mat_to_quat(r):
@@ -23,14 +29,26 @@ def fmt(v):
     return " ".join(f"{float(x):.6g}" for x in v)
 
 
-def build(cam_center_y, cam_bottom_z, kp, kv):
-    optical = sc.mount_transform(cam_center_y, cam_bottom_z)
-    camera_link = sc.transform((sc.CAM_BACK_X + sc.CAM_DEPTH - sc.CAM_ORIGIN_BEHIND_FRONT,
-                                cam_center_y + sc.CAM_ORIGIN_FROM_CENTER_Y, cam_bottom_z + sc.CAM_HEIGHT / 2))
-    box_center = np.array([sc.CAM_BACK_X + sc.CAM_DEPTH / 2, cam_center_y, cam_bottom_z + sc.CAM_HEIGHT / 2])
+def mount_kwargs(camera):
+    if camera == "color":
+        return dict(camera="color")
+    return dict(ms.MOUNT)
+
+
+def build(kp, kv, camera=ms.CAMERA):
+    kw = mount_kwargs(camera)
+    optical = sc.mount_transform(**kw)
+    cam_center_y = kw.get("cam_center_y", sc.CAM_CENTER_Y)
+    cam_bottom_z = kw.get("cam_bottom_z", sc.CAM_BOTTOM_Z)
+    cam_back_x = kw.get("cam_back_x", sc.CAM_BACK_X)
+    camera_link = sc.transform((cam_back_x + sc.CAM_DEPTH - sc.CAM_ORIGIN_BEHIND_FRONT,
+                                cam_center_y + sc.CAM_ORIGIN_FROM_CENTER_Y, cam_bottom_z + sc.CAM_HEIGHT / 2),
+                               (0.0, 0.0, kw.get("cam_yaw", 0.0)))
+    box_center = camera_link[:3, 3] - camera_link[:3, :3] @ np.array([sc.CAM_DEPTH / 2 - sc.CAM_ORIGIN_BEHIND_FRONT,
+                                                                       sc.CAM_ORIGIN_FROM_CENTER_Y, 0.0])
     r_opt = optical[:3, :3]
     xy_axes = np.concatenate((r_opt[:, 0], -r_opt[:, 1]))
-    fovy = math.degrees(2 * math.atan(242.520 / 606.322))
+    fovy = math.degrees(2 * math.atan(ms.TAN_V if camera == ms.CAMERA else 242.520 / 606.322))
     return f"""<mujoco model="twolinkbot">
   <compiler angle="radian" meshdir="../assets/twolink/meshes"/>
   <option timestep="0.00166666667" gravity="0 0 -9.81"/>
@@ -83,11 +101,12 @@ def build(cam_center_y, cam_bottom_z, kp, kv):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--cam_center_y", type=float, default=sc.CAM_CENTER_Y)
-    p.add_argument("--cam_bottom_z", type=float, default=sc.CAM_BOTTOM_Z)
     p.add_argument("--out", type=str, default=os.path.join(HERE, "twolink.xml"))
+    p.add_argument("--camera", type=str, default=ms.CAMERA, choices=("color", "ir"))
+    p.add_argument("--kp", type=float, nargs=2, default=(4.0, 1.0))
+    p.add_argument("--kv", type=float, nargs=2, default=(0.4, 0.08))
     a = p.parse_args()
-    xml = build(a.cam_center_y, a.cam_bottom_z, kp=(4.0, 1.0), kv=(0.4, 0.08))
+    xml = build(kp=tuple(a.kp), kv=tuple(a.kv), camera=a.camera)
     with open(a.out, "w") as f:
         f.write(xml)
     import mujoco
@@ -101,6 +120,6 @@ if __name__ == "__main__":
         d.qpos[:] = q
         mujoco.mj_kinematics(m, d)
         sid = m.site("color_optical").id
-        t_ref = sc.camera_transform(q, sc.mount_transform(a.cam_center_y, a.cam_bottom_z))
+        t_ref = sc.camera_transform(q, sc.mount_transform(**mount_kwargs(a.camera)))
         worst = max(worst, np.abs(d.site_xpos[sid] - t_ref[:3, 3]).max(), np.abs(d.site_xmat[sid].reshape(3, 3) - t_ref[:3, :3]).max())
     print("MJCF", a.out, "nq", m.nq, "nu", m.nu, "max |site - servo_core camera_transform|", worst)

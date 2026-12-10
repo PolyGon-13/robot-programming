@@ -18,13 +18,14 @@ from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_from_matrix
 
 from . import geometry as geo
+from . import measured as ms
 
 SIM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 URDF_PATH = os.path.join(SIM_DIR, "assets", "twolink", "twolinkbot.urdf")
 USD_DIR = os.path.join(SIM_DIR, "assets", "usd")
 
-JOINT_STIFFNESS = {"joint1": 4.0, "joint2": 1.0}
-JOINT_DAMPING = {"joint1": 0.4, "joint2": 0.08}
+JOINT_STIFFNESS = {"joint1": 400.0, "joint2": 200.0}
+JOINT_DAMPING = {"joint1": 8.0, "joint2": 4.0}
 
 TWOLINK_CFG = ArticulationCfg(
     spawn=sim_utils.UrdfFileCfg(
@@ -51,7 +52,7 @@ TWOLINK_CFG = ArticulationCfg(
             stiffness=JOINT_STIFFNESS,
             damping=JOINT_DAMPING,
             effort_limit_sim=10.0,
-            velocity_limit_sim=3.0,
+            velocity_limit_sim=6.0,
         )
     },
 )
@@ -62,7 +63,8 @@ class MarkerTrackEnvCfg(DirectRLEnvCfg):
     decimation = 10
     episode_length_s = 20.0
     action_space = 2
-    observation_space = 10
+    obs_history = 1
+    observation_space = 10 * obs_history
     state_space = 0
 
     sim: SimulationCfg = SimulationCfg(dt=1 / 100, render_interval=decimation)
@@ -73,8 +75,8 @@ class MarkerTrackEnvCfg(DirectRLEnvCfg):
     show_marker = False
 
     d_goal = 0.20
-    q_lower = (-3.0, -3.0)
-    q_upper = (3.0, 3.0)
+    q_lower = ms.Q_MIN
+    q_upper = ms.Q_MAX
     max_dq = 0.2
     joint_v_max = 2.0
     start_pose = (0.0, math.pi / 2)
@@ -82,34 +84,43 @@ class MarkerTrackEnvCfg(DirectRLEnvCfg):
     random_start_prob = 0.5
     random_start_frac = 0.8
 
-    command_delay_steps = (1, 2)
-    lag_tau_range = ((0.15, 0.25), (0.20, 0.50))
+    command_delay_steps = (0, 0)
+    cmd_delay_range = ms.CMD_DELAY_RANGE
+    lag_tau_range = (ms.LAG_TAU_RANGE, ms.LAG_TAU_RANGE)
+    joint_v_max_range = ms.JOINT_V_MAX_RANGE
     deadband_range = ((0.003, 0.005), (0.0, 0.005))
-    stick_prob_range = (0.0, 0.05)
+    stick_prob_range = ms.STICK_PROB_RANGE
     stick_steps = (2, 8)
-    obs_latency_steps = 1
-    stale_obs_prob = 0.05
+    obs_latency_steps = 0
+    stale_obs_prob = 0.0
+    state_latency_range = ms.STATE_LATENCY_RANGE
+    camera_latency_range = ms.CAMERA_LATENCY_RANGE
+    state_stale_prob = 0.0
+    state_sample_period = 1.0 / ms.STATE_RATE
 
-    mount_pos_nominal = (0.10853, 0.03233, 0.02864)
-    mount_pos_range = (0.01, 0.01, 0.005)
-    mount_yaw_range = math.radians(5.0)
+    mount_pos_nominal = ms.MOUNT_POS
+    mount_pos_range = (0.005, 0.012, 0.004)
+    mount_yaw_nominal = ms.MOUNT_YAW
+    mount_yaw_range = math.radians(2.0)
 
-    hfov_tan_half = 324.964 / 606.542
-    vfov_tan_half = 242.520 / 606.322
+    hfov_tan_half = ms.TAN_H
+    vfov_tan_half = ms.TAN_V
     z_range = (0.08, 1.5)
     max_view_angle = math.radians(70.0)
     marker_half_size = 0.03
 
     q_quant = 2 * math.pi / 16384
     q_noise = 0.001
-    pos_noise = 0.002
-    z_noise_frac = 0.005
-    z_bias_range = (0.995, 1.005)
+    pos_noise = ms.POS_NOISE
+    z_noise_frac = ms.Z_NOISE_FRAC
+    z_bias_range = ms.Z_BIAS_RANGE
     psi_flip_angle = math.radians(8.0)
     psi_flip_prob = 0.5
     psi_gain_range = (0.6, 1.0)
     psi_noise_range = (math.radians(1.0), math.radians(5.0))
-    dropout_prob_range = (0.0, 0.1)
+    dropout_prob_range = (0.0, 0.03)
+    occlusion_prob = 0.0
+    occlusion_steps = (3, 50)
 
     marker_waypoint_q_frac = 0.95
     marker_min_radius = 0.15
@@ -127,18 +138,27 @@ class MarkerTrackEnvCfg(DirectRLEnvCfg):
     marker_jitter_freq_range = (0.4, 1.5)
 
     w_center = 1.0
-    w_dist = 1.0
+    w_dist = 2.0
     w_parallel = 0.3
+    w_center_fine = 0.0
+    w_dist_fine = 0.0
+    sigma_center_fine = 0.02
+    sigma_dist_fine = 0.01
     sigma_center = 0.1
     sigma_dist = 0.05
     sigma_parallel = 0.2
-    w_lost = -1.0
-    w_dist_lin = -2.0
+    w_lost = -0.5
+    w_dist_lin = -5.0
+    dist_lin_clip = 10.0
     w_center_lin = -0.5
     w_action = -0.01
-    w_action_rate = -0.1
+    w_action_rate = -0.3
+    w_action_jerk = 0.0
+    w_still = 0.0
+    still_sigma_theta = 0.05
+    still_sigma_dist = 0.02
     w_limit = -0.5
-    limit_margin_frac = 0.95
+    limit_margin = 0.15
 
 
 class MarkerTrackEnv(DirectRLEnv):
@@ -158,11 +178,20 @@ class MarkerTrackEnv(DirectRLEnv):
         self.q_applied = torch.zeros(n, 2, device=dev)
         self.q_ref = torch.zeros(n, 2, device=dev)
         self.lag_tau = torch.ones(n, 2, device=dev)
+        self.q_applied_prev = torch.zeros(n, 2, device=dev)
+        self.sub_idx = 0
+        self.cmd_delay_sub = torch.zeros(n, dtype=torch.long, device=dev)
+        self.joint_v_max = torch.full((n,), self.cfg.joint_v_max, device=dev)
+        self.q_hist = torch.zeros(n, 16, 2, device=dev)
+        self.state_lat_sub = torch.ones(n, dtype=torch.long, device=dev)
+        self.cam_lat_sub = torch.ones(n, dtype=torch.long, device=dev)
+        self.q_obs_last = torch.zeros(n, 2, device=dev)
         self.deadband = torch.zeros(n, 2, device=dev)
         self.stick_prob = torch.zeros(n, device=dev)
         self.stick_left = torch.zeros(n, dtype=torch.long, device=dev)
         self.actions = torch.zeros(n, 2, device=dev)
         self.prev_actions = torch.zeros(n, 2, device=dev)
+        self.prev2_actions = torch.zeros(n, 2, device=dev)
 
         self.mount_pos = torch.zeros(n, 3, device=dev)
         self.mount_yaw = torch.zeros(n, device=dev)
@@ -171,6 +200,7 @@ class MarkerTrackEnv(DirectRLEnv):
         self.psi_gain = torch.ones(n, device=dev)
         self.psi_noise = torch.zeros(n, device=dev)
         self.dropout_prob = torch.zeros(n, device=dev)
+        self.occl_left = torch.zeros(n, dtype=torch.long, device=dev)
 
         self.mk_time = torch.zeros(n, device=dev)
         self.mk_static = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -198,7 +228,9 @@ class MarkerTrackEnv(DirectRLEnv):
         self.meas_queue = torch.zeros(n, lat + 1, 5, device=dev)
         self.last_seen = torch.zeros(n, 4, device=dev)
         self.steps_unseen = torch.zeros(n, device=dev)
-        self.last_obs = torch.zeros(n, self.cfg.observation_space, device=dev)
+        self.last_obs = torch.zeros(n, 10, device=dev)
+        self.obs_hist = torch.zeros(n, self.cfg.obs_history, 10, device=dev)
+        self.hist_fresh = torch.ones(n, dtype=torch.bool, device=dev)
 
     def _setup_scene(self):
         self.robot = Articulation(self.cfg.robot_cfg)
@@ -226,10 +258,15 @@ class MarkerTrackEnv(DirectRLEnv):
     def _uniform(self, lo, hi, shape) -> torch.Tensor:
         return lo + (hi - lo) * torch.rand(shape, device=self.device)
 
+    def _q_in_limits(self, frac, k) -> torch.Tensor:
+        mid = 0.5 * (self.q_lower + self.q_upper)
+        half = 0.5 * (self.q_upper - self.q_lower) * frac
+        return self._uniform(mid - half, mid + half, (k, 2))
+
     def _sample_waypoint(self, env_ids, q=None):
         c, k = self.cfg, len(env_ids)
         if q is None:
-            q = self._uniform(self.q_lower * c.marker_waypoint_q_frac, self.q_upper * c.marker_waypoint_q_frac, (k, 2))
+            q = self._q_in_limits(c.marker_waypoint_q_frac, k)
         cam_pos, cam_rot = geo.camera_pose(q, self.mount_pos[env_ids], self.mount_yaw[env_ids])
         dist = self._uniform(*c.marker_dist_range, (k,))
         lateral = self._uniform(-c.marker_lateral_frac, c.marker_lateral_frac, (k,)) * c.hfov_tan_half * dist
@@ -279,24 +316,42 @@ class MarkerTrackEnv(DirectRLEnv):
             self.cfg.max_view_angle, self.cfg.marker_half_size,
         )
 
+    def _delayed_q(self, lag_sub: torch.Tensor) -> torch.Tensor:
+        idx = (lag_sub - 1).clamp(min=0, max=self.q_hist.shape[1] - 1)
+        q_old = self.q_hist[torch.arange(self.num_envs, device=self.device), idx]
+        return torch.where((lag_sub <= 0).unsqueeze(-1), self.robot.data.joint_pos[:, self._joint_ids], q_old)
+
     def _measure(self) -> torch.Tensor:
         n = self.num_envs
-        pos = self.p_cam + self.cfg.pos_noise * torch.randn(n, 3, device=self.device)
-        z = self.p_cam[:, 2]
+        cam_pos, cam_rot = geo.camera_pose(self._delayed_q(self.cam_lat_sub), self.mount_pos, self.mount_yaw)
+        p_cam, r_cam = geo.marker_in_camera(cam_pos, cam_rot, self.marker_pos, self.marker_rot)
+        _, _, e_psi = geo.tracking_errors(p_cam, r_cam, self.cfg.d_goal)
+        vis = geo.visible(
+            p_cam, r_cam, self.cfg.hfov_tan_half, self.cfg.vfov_tan_half, self.cfg.z_range,
+            self.cfg.max_view_angle, self.cfg.marker_half_size,
+        )
+        pos = p_cam + self.cfg.pos_noise * torch.randn(n, 3, device=self.device)
+        z = p_cam[:, 2]
         pos[:, 2] = z * self.z_bias + self.cfg.z_noise_frac * z * torch.randn(n, device=self.device)
-        psi = self.psi_gain * self.e_psi + self.psi_noise * torch.randn(n, device=self.device)
-        flip = (self.e_psi.abs() < self.cfg.psi_flip_angle) & (torch.rand(n, device=self.device) < self.cfg.psi_flip_prob)
+        psi = self.psi_gain * e_psi + self.psi_noise * torch.randn(n, device=self.device)
+        flip = (e_psi.abs() < self.cfg.psi_flip_angle) & (torch.rand(n, device=self.device) < self.cfg.psi_flip_prob)
         psi = torch.where(flip, -psi, psi)
-        seen = self.is_visible & (torch.rand(n, device=self.device) >= self.dropout_prob)
+        start = (self.occl_left == 0) & (torch.rand(n, device=self.device) < self.cfg.occlusion_prob)
+        n_occl = torch.randint(self.cfg.occlusion_steps[0], self.cfg.occlusion_steps[1] + 1, (n,), device=self.device)
+        self.occl_left = torch.where(start, n_occl, (self.occl_left - 1).clamp(min=0))
+        seen = vis & (torch.rand(n, device=self.device) >= self.dropout_prob) & (self.occl_left == 0)
         return torch.cat((pos, psi.unsqueeze(-1), seen.float().unsqueeze(-1)), dim=-1)
 
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self.prev2_actions = self.prev_actions.clone()
         self.prev_actions = self.actions.clone()
         self.actions = actions.clone().clamp(-1.0, 1.0)
         self.q_cmd = torch.max(torch.min(self.q_cmd + self.cfg.max_dq * self.actions, self.q_upper), self.q_lower)
         self.cmd_queue = torch.roll(self.cmd_queue, 1, dims=1)
         self.cmd_queue[:, 0] = self.q_cmd
+        self.q_applied_prev = self.q_applied.clone()
         self.q_applied = self.cmd_queue[torch.arange(self.num_envs, device=self.device), self.cmd_delay]
+        self.sub_idx = 0
         moving2 = (self.q_applied[:, 1] - self.q_ref[:, 1]).abs() > self.deadband[:, 1]
         start = (self.stick_left == 0) & moving2 & (torch.rand(self.num_envs, device=self.device) < self.stick_prob)
         n_stick = torch.randint(self.cfg.stick_steps[0], self.cfg.stick_steps[1] + 1, (self.num_envs,), device=self.device)
@@ -305,12 +360,16 @@ class MarkerTrackEnv(DirectRLEnv):
         self._update_marker(advance=True)
 
     def _apply_action(self) -> None:
-        err = self.q_applied - self.q_ref
+        self.q_hist = torch.roll(self.q_hist, 1, dims=1)
+        self.q_hist[:, 0] = self.robot.data.joint_pos[:, self._joint_ids]
+        target = torch.where((self.sub_idx < self.cmd_delay_sub).unsqueeze(-1), self.q_applied_prev, self.q_applied)
+        self.sub_idx += 1
+        err = target - self.q_ref
         alpha = (self.physics_dt / self.lag_tau).clamp(max=1.0)
         move = err.abs() > self.deadband
         move[:, 1] &= self.stick_left == 0
-        v_step = self.cfg.joint_v_max * self.physics_dt
-        self.q_ref = self.q_ref + torch.where(move, (alpha * err).clamp(-v_step, v_step), torch.zeros_like(err))
+        v_step = (self.joint_v_max * self.physics_dt).unsqueeze(-1)
+        self.q_ref = self.q_ref + torch.where(move, torch.max(torch.min(alpha * err, v_step), -v_step), torch.zeros_like(err))
         self.robot.set_joint_position_target(self.q_ref, joint_ids=self._joint_ids)
 
     def _get_observations(self) -> dict:
@@ -322,7 +381,11 @@ class MarkerTrackEnv(DirectRLEnv):
         seen = m[:, 4] > 0.5
         self.last_seen = torch.where(seen.unsqueeze(-1), m[:, :4], self.last_seen)
         self.steps_unseen = torch.where(seen, torch.zeros_like(self.steps_unseen), self.steps_unseen + 1)
-        q = self.robot.data.joint_pos[:, self._joint_ids] + self.q_offset
+        q = self._delayed_q(self.state_lat_sub)
+        stale_q = (torch.rand(self.num_envs, device=self.device) < self.cfg.state_stale_prob) & (self.episode_length_buf > 0)
+        q = torch.where(stale_q.unsqueeze(-1), self.q_obs_last, q)
+        self.q_obs_last = q.clone()
+        q = q + self.q_offset
         q = q + self.cfg.q_noise * torch.randn_like(q)
         q = torch.round(q / self.cfg.q_quant) * self.cfg.q_quant
         obs = torch.cat(
@@ -340,11 +403,15 @@ class MarkerTrackEnv(DirectRLEnv):
         stale = (torch.rand(self.num_envs, device=self.device) < self.cfg.stale_obs_prob) & (self.episode_length_buf > 0)
         obs = torch.where(stale.unsqueeze(-1), self.last_obs, obs)
         self.last_obs = obs.clone()
+        self.obs_hist = torch.roll(self.obs_hist, 1, dims=1)
+        self.obs_hist[:, 0] = obs
+        self.obs_hist = torch.where(self.hist_fresh.view(-1, 1, 1), obs.unsqueeze(1).expand_as(self.obs_hist), self.obs_hist)
+        self.hist_fresh[:] = False
         if self.marker_vis is not None:
             self.marker_vis.visualize(
                 translations=self.marker_pos + self.scene.env_origins, orientations=quat_from_matrix(self.marker_rot)
             )
-        return {"policy": obs}
+        return {"policy": self.obs_hist.flatten(1)}
 
     def _get_rewards(self) -> torch.Tensor:
         self._compute_state()
@@ -352,20 +419,26 @@ class MarkerTrackEnv(DirectRLEnv):
         r_center = torch.exp(-torch.square(self.e_theta / self.cfg.sigma_center))
         r_dist = torch.exp(-torch.square(self.e_d / self.cfg.sigma_dist))
         r_par = torch.exp(-torch.square(self.e_psi / self.cfg.sigma_parallel))
-        r_track = vis * (self.cfg.w_center * r_center + self.cfg.w_dist * r_dist + self.cfg.w_parallel * r_par)
-        r_lin = vis * (self.cfg.w_dist_lin * self.e_d.abs() + self.cfg.w_center_lin * self.e_theta.abs())
+        r_fine = self.cfg.w_center_fine * torch.exp(-torch.square(self.e_theta / self.cfg.sigma_center_fine)) + self.cfg.w_dist_fine * torch.exp(-torch.square(self.e_d / self.cfg.sigma_dist_fine))
+        r_track = vis * (self.cfg.w_center * r_center + self.cfg.w_dist * r_dist + self.cfg.w_parallel * r_par + r_fine)
+        r_lin = vis * (self.cfg.w_dist_lin * self.e_d.abs().clamp(max=self.cfg.dist_lin_clip) + self.cfg.w_center_lin * self.e_theta.abs())
         r_lost = self.cfg.w_lost * (1.0 - vis)
         r_act = self.cfg.w_action * torch.sum(torch.square(self.actions), dim=-1)
         r_rate = self.cfg.w_action_rate * torch.sum(torch.square(self.actions - self.prev_actions), dim=-1)
+        r_jerk = self.cfg.w_action_jerk * torch.sum(torch.square(self.actions - 2 * self.prev_actions + self.prev2_actions), dim=-1)
+        on_target = torch.exp(-torch.square(self.e_theta / self.cfg.still_sigma_theta) - torch.square(self.e_d / self.cfg.still_sigma_dist))
+        r_still = self.cfg.w_still * vis * on_target * torch.sum(torch.square(self.actions), dim=-1)
         q = self.robot.data.joint_pos[:, self._joint_ids]
-        frac = torch.where(q >= 0, q / self.q_upper, q / self.q_lower)
-        r_limit = self.cfg.w_limit * torch.sum((frac - self.cfg.limit_margin_frac).clamp(min=0.0) / (1 - self.cfg.limit_margin_frac), dim=-1)
-        total = r_track + r_lin + r_lost + r_act + r_rate + r_limit
+        room = torch.min(q - self.q_lower, self.q_upper - q)
+        r_limit = self.cfg.w_limit * torch.sum((1.0 - room / self.cfg.limit_margin).clamp(min=0.0), dim=-1)
+        total = r_track + r_lin + r_lost + r_act + r_rate + r_jerk + r_still + r_limit
         log = self.extras.setdefault("log", {})
         log["Episode_Reward/center"] = (vis * r_center).mean()
         log["Episode_Reward/dist"] = (vis * r_dist).mean()
         log["Episode_Reward/parallel"] = (vis * r_par).mean()
         log["Episode_Reward/linear_err"] = r_lin.mean()
+        log["Episode_Reward/jerk"] = r_jerk.mean()
+        log["Episode_Reward/still"] = r_still.mean()
         log["Metrics/visible"] = vis.mean()
         n_vis = vis.sum().clamp(min=1.0)
         log["Metrics/abs_e_theta_deg"] = (vis * torch.rad2deg(self.e_theta.abs())).sum() / n_vis
@@ -384,7 +457,7 @@ class MarkerTrackEnv(DirectRLEnv):
         k, dev, c = len(env_ids), self.device, self.cfg
 
         q = torch.tensor(c.start_pose, device=dev).repeat(k, 1) + self._uniform(-c.start_noise, c.start_noise, (k, 2))
-        rand_q = self._uniform(self.q_lower * c.random_start_frac, self.q_upper * c.random_start_frac, (k, 2))
+        rand_q = self._q_in_limits(c.random_start_frac, k)
         use_rand = torch.rand(k, device=dev) < c.random_start_prob
         q = torch.where(use_rand.unsqueeze(-1), rand_q, q)
         q = torch.max(torch.min(q, self.q_upper), self.q_lower)
@@ -394,6 +467,15 @@ class MarkerTrackEnv(DirectRLEnv):
         self.q_cmd[env_ids] = q
         self.q_applied[env_ids] = q
         self.q_ref[env_ids] = q
+        self.q_applied_prev[env_ids] = q
+        self.q_hist[env_ids] = q.unsqueeze(1)
+        self.q_obs_last[env_ids] = q
+        dt_sim = c.sim.dt
+        self.cmd_delay_sub[env_ids] = torch.round(self._uniform(*c.cmd_delay_range, (k,)) / dt_sim).long()
+        state_age = self._uniform(*c.state_latency_range, (k,)) + self._uniform(0.0, c.state_sample_period, (k,))
+        self.state_lat_sub[env_ids] = torch.round(state_age / dt_sim).long()
+        self.cam_lat_sub[env_ids] = torch.round(self._uniform(*c.camera_latency_range, (k,)) / dt_sim).long()
+        self.joint_v_max[env_ids] = self._uniform(*c.joint_v_max_range, (k,))
         lag = torch.tensor(c.lag_tau_range, device=dev)
         self.lag_tau[env_ids] = lag[:, 0] + (lag[:, 1] - lag[:, 0]) * torch.rand(k, 2, device=dev)
         db = torch.tensor(c.deadband_range, device=dev)
@@ -404,16 +486,18 @@ class MarkerTrackEnv(DirectRLEnv):
         self.cmd_delay[env_ids] = torch.randint(c.command_delay_steps[0], c.command_delay_steps[1] + 1, (k,), device=dev)
         self.actions[env_ids] = 0.0
         self.prev_actions[env_ids] = 0.0
+        self.prev2_actions[env_ids] = 0.0
 
         nominal = torch.tensor(c.mount_pos_nominal, device=dev)
         span = torch.tensor(c.mount_pos_range, device=dev)
         self.mount_pos[env_ids] = nominal + self._uniform(-span, span, (k, 3))
-        self.mount_yaw[env_ids] = self._uniform(-c.mount_yaw_range, c.mount_yaw_range, (k,))
+        self.mount_yaw[env_ids] = c.mount_yaw_nominal + self._uniform(-c.mount_yaw_range, c.mount_yaw_range, (k,))
         self.q_offset[env_ids] = self._uniform(-0.003, 0.003, (k, 2))
         self.z_bias[env_ids] = self._uniform(*c.z_bias_range, (k,))
         self.psi_gain[env_ids] = self._uniform(*c.psi_gain_range, (k,))
         self.psi_noise[env_ids] = self._uniform(*c.psi_noise_range, (k,))
         self.dropout_prob[env_ids] = self._uniform(*c.dropout_prob_range, (k,))
+        self.occl_left[env_ids] = 0
 
         self.mk_time[env_ids] = 0.0
         self.mk_static[env_ids] = torch.rand(k, device=dev) < c.marker_static_prob
@@ -440,3 +524,4 @@ class MarkerTrackEnv(DirectRLEnv):
         self.last_seen[env_ids] = 0.0
         self.steps_unseen[env_ids] = 0.0
         self.last_obs[env_ids] = 0.0
+        self.hist_fresh[env_ids] = True

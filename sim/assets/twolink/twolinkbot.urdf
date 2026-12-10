@@ -32,7 +32,7 @@
     <child link="link1" />
     <origin rpy="0 0 0" xyz="0 0 0.128" />
     <axis xyz="0 0 1" />
-    <limit lower="-3.0" upper="3.0" effort="10.0" velocity="3.0" />
+    <limit lower="-6.0" upper="4.3" effort="10.0" velocity="6.0" />
   </joint>
   <link name="link1">
     <visual>
@@ -59,7 +59,7 @@
     <child link="link2" />
     <origin rpy="0 0 0" xyz="0.143 0 0.052" />
     <axis xyz="0 0 1" />
-    <limit lower="-3.0" upper="3.0" effort="10.0" velocity="3.0" />
+    <limit lower="-3.0" upper="3.0" effort="10.0" velocity="6.0" />
   </joint>
   <link name="link2">
     <visual>

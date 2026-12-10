@@ -14,19 +14,31 @@ REPO = os.path.dirname(SIM)
 sys.path.insert(0, SIM)
 sys.path.insert(0, os.path.join(REPO, "src", "visual_servo", "visual_servo"))
 
+import importlib.util
+
 import servo_core as sc
+
+_spec = importlib.util.spec_from_file_location("measured", os.path.join(SIM, "twolink_rl", "measured.py"))
+ms = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ms)
 from deploy.obs_builder import ObservationBuilder, e_psi_from_quat
 from deploy.policy_np import NumpyPolicy
 
 CONTROL_DT = 0.1
-TICK_DT = 1.0 / 30.0
-TICKS_PER_CONTROL = 3
+TICK_DT = 1.0 / ms.CAMERA_RATE
+TICKS_PER_CONTROL = int(round(CONTROL_DT / TICK_DT))
+IK_TICKS = int(round(1.0 / (sc.VisualServo.CONTROL_RATE * TICK_DT)))
 MARKER_HALF = 0.03
 V_MAX_JOINT = 2.0
 D_GOAL = sc.D_GOAL
 START_Q = np.array([0.0, math.pi / 2])
-TAN_H = 324.964 / 606.542
-TAN_V = 242.520 / 606.322
+TAN_H = ms.TAN_H
+TAN_V = ms.TAN_V
+MOUNT = sc.mount_transform(**ms.MOUNT)
+Q_MIN = np.array(ms.Q_MIN)
+Q_MAX = np.array(ms.Q_MAX)
+RL_HOLD_AFTER = 0.0
+RL_ACTION_EMA = 0.0
 SCENARIOS = ("static", "lateral", "depth", "step", "wander", "near", "far", "edge", "edge_right", "jitter", "orbit", "waypoints")
 
 
@@ -60,7 +72,7 @@ class MarkerPath:
             self.b0 = math.atan2(self.p0[1], self.p0[0])
             self.dir = 1.0 if rng.random() < 0.5 else -1.0
         if scenario == "waypoints":
-            self.mount = sc.mount_transform()
+            self.mount = MOUNT
             self.base, self.yaw = self.p0.copy(), self.yaw0
             self.hold = rng.uniform(0.0, 2.0)
             self._new_waypoint()
@@ -77,7 +89,8 @@ class MarkerPath:
             self.phase = rng.uniform(0, 2 * math.pi, 3)
 
     def _new_waypoint(self):
-        q = self.rng.uniform(sc.Q_MIN * 0.95, sc.Q_MAX * 0.95)
+        mid, half = (Q_MAX + Q_MIN) / 2, (Q_MAX - Q_MIN) / 2 * 0.95
+        q = self.rng.uniform(mid - half, mid + half)
         tf = sc.camera_transform(q, self.mount)
         cp, cz, cx = tf[:3, 3], tf[:3, 2], tf[:3, 0]
         dist = self.rng.uniform(0.15, 0.65)
@@ -144,68 +157,94 @@ class MarkerPath:
 class Actuator:
     def __init__(self, rng, ideal, stiction):
         self.ideal = ideal
-        self.delay = int(rng.integers(1, 3))
-        self.tau = np.array([rng.uniform(0.15, 0.25), rng.uniform(0.20, 0.50)])
+        self.delay = 0.0 if ideal else rng.uniform(*ms.CMD_DELAY_RANGE)
+        self.tau = rng.uniform(*ms.LAG_TAU_RANGE, 2)
+        self.v_max = rng.uniform(*ms.JOINT_V_MAX_RANGE)
         self.deadband = np.array([rng.uniform(0.003, 0.005), rng.uniform(0.0, 0.005)])
-        self.stick_prob = rng.uniform(0.0, 0.05) if stiction else 0.0
+        self.stick_prob = rng.uniform(*ms.STICK_PROB_RANGE) if stiction else 0.0
         self.rng = rng
 
     def reset(self, q):
-        self.queue = [np.array(q, dtype=float) for _ in range(self.delay + 1)]
+        self.pending = []
         self.ref = np.array(q, dtype=float)
         self.applied = np.array(q, dtype=float)
-        self.stick_left = 0
+        self.stick_until = 0.0
+        self.next_stick_check = 0.0
 
-    def command(self, q_cmd):
-        self.queue = [np.array(q_cmd, dtype=float)] + self.queue[:-1]
-        self.applied = self.queue[self.delay]
-        moving2 = abs(self.applied[1] - self.ref[1]) > self.deadband[1]
-        if self.stick_left == 0 and moving2 and self.rng.random() < self.stick_prob:
-            self.stick_left = int(self.rng.integers(2, 9))
-        elif self.stick_left > 0:
-            self.stick_left -= 1
+    def command(self, q_cmd, t):
+        q_cmd = np.array(q_cmd, dtype=float)
+        self.pending.append((t + self.delay, q_cmd))
+        if t >= self.next_stick_check:
+            self.next_stick_check = t + CONTROL_DT
+            moving2 = abs(q_cmd[1] - self.ref[1]) > self.deadband[1]
+            if t >= self.stick_until and moving2 and self.rng.random() < self.stick_prob:
+                self.stick_until = t + CONTROL_DT * int(self.rng.integers(2, 9))
 
-    def physics(self, dt):
+    def physics(self, dt, t):
+        while self.pending and self.pending[0][0] <= t + 1e-12:
+            self.applied = self.pending.pop(0)[1]
         if self.ideal:
             return self.applied
         err = self.applied - self.ref
         move = np.abs(err) > self.deadband
-        if self.stick_left > 0:
+        if t < self.stick_until:
             move[1] = False
-        step = np.clip(np.minimum(dt / self.tau, 1.0) * err, -V_MAX_JOINT * dt, V_MAX_JOINT * dt)
+        step = np.clip(np.minimum(dt / self.tau, 1.0) * err, -self.v_max * dt, self.v_max * dt)
         self.ref = self.ref + np.where(move, step, 0.0)
         return self.ref
 
 
-class Sensor:
-    def __init__(self, rng, noise, latency):
+class StateReporter:
+    def __init__(self, rng, noise, q0):
         self.rng = rng
         self.noise = noise
-        self.latency = latency
-        self.z_bias = rng.uniform(0.995, 1.005) if noise else 1.0
+        self.period = 1.0 / ms.STATE_RATE
+        self.latency = rng.uniform(*ms.STATE_LATENCY_RANGE)
+        self.next_t = rng.uniform(0.0, self.period)
+        self.hist_t = [0.0]
+        self.hist_q = [np.array(q0, dtype=float)]
+        self.value = np.array(q0, dtype=float)
+
+    def record(self, t, q):
+        self.hist_t.append(t)
+        self.hist_q.append(np.array(q, dtype=float))
+        if len(self.hist_t) > 120:
+            del self.hist_t[:-120], self.hist_q[:-120]
+
+    def poll(self, t):
+        while self.next_t <= t + 1e-9:
+            ts = self.next_t - self.latency
+            hq = np.array(self.hist_q)
+            q = np.array([np.interp(ts, self.hist_t, hq[:, i]) for i in range(2)])
+            if self.noise:
+                q = np.round((q + self.rng.normal(0, 0.001, 2)) / (2 * math.pi / 16384)) * (2 * math.pi / 16384)
+            self.value = q
+            self.next_t += self.period
+
+
+class Sensor:
+    def __init__(self, rng, noise):
+        self.rng = rng
+        self.noise = noise
+        self.latency = rng.uniform(*ms.CAMERA_LATENCY_RANGE)
+        self.z_bias = rng.uniform(*ms.Z_BIAS_RANGE) if noise else 1.0
         self.psi_gain = rng.uniform(0.6, 1.0) if noise else 1.0
         self.psi_sigma = rng.uniform(math.radians(1), math.radians(5)) if noise else 0.0
-        self.dropout = rng.uniform(0.0, 0.1) if noise else 0.0
-        self.buf = []
+        self.dropout = rng.uniform(0.0, 0.03) if noise else 0.0
 
     def measure(self, p_true, r_true, visible):
         if not visible or self.rng.random() < self.dropout:
-            m = None
-        else:
-            p = p_true.copy()
-            if self.noise:
-                p += self.rng.normal(0, 0.002, 3)
-                p[2] = p_true[2] * self.z_bias + self.rng.normal(0, 0.005 * p_true[2])
-            n = r_true[:, 2]
-            psi_true = math.atan2(n[0], -n[2])
-            psi = psi_true * self.psi_gain + self.rng.normal(0, self.psi_sigma) if self.noise else psi_true
-            if self.noise and abs(psi_true) < math.radians(8) and self.rng.random() < 0.5:
-                psi = -psi
-            m = (p, psi, rot_to_quat_xyzw(r_true))
-        self.buf.append(m)
-        if len(self.buf) > self.latency + 1:
-            self.buf.pop(0)
-        return self.buf[0]
+            return None
+        p = p_true.copy()
+        if self.noise:
+            p += self.rng.normal(0, ms.POS_NOISE, 3)
+            p[2] = p_true[2] * self.z_bias + self.rng.normal(0, ms.Z_NOISE_FRAC * p_true[2])
+        n = r_true[:, 2]
+        psi_true = math.atan2(n[0], -n[2])
+        psi = psi_true * self.psi_gain + self.rng.normal(0, self.psi_sigma) if self.noise else psi_true
+        if self.noise and abs(psi_true) < math.radians(8) and self.rng.random() < 0.5:
+            psi = -psi
+        return (p, psi, rot_to_quat_xyzw(r_true))
 
 
 def visible(p, r):
@@ -220,31 +259,70 @@ def visible(p, r):
 def make_controller(name, policy_path, q0, ik_kwargs=None):
     if name == "rl":
         pol = NumpyPolicy(policy_path)
-        ob = ObservationBuilder(q0, d_goal=pol.d_goal, q_min=pol.q_min, q_max=pol.q_max, max_dq=pol.max_dq)
-        state = {"q_cmd": np.array(q0, dtype=float)}
+        ob = ObservationBuilder(q0, d_goal=pol.d_goal, q_min=np.maximum(pol.q_min, Q_MIN),
+                                q_max=np.minimum(pol.q_max, Q_MAX), max_dq=pol.max_dq,
+                                history=pol.obs_history)
 
-        def step(meas, q_meas, tick):
-            if tick % TICKS_PER_CONTROL == 0:
-                p, psi = (meas[0], meas[1]) if meas is not None else (None, 0.0)
-                state["q_cmd"] = ob.apply(pol.act(ob.observe(p, psi, q_meas)))
-            return state["q_cmd"].copy()
+        hold_steps = int(round(RL_HOLD_AFTER / CONTROL_DT)) if RL_HOLD_AFTER > 0 else 0
+        filt = {"a": np.zeros(2)}
 
-        return step
+        def step(meas, q_meas):
+            p, psi = (meas[0], meas[1]) if meas is not None else (None, 0.0)
+            obs = ob.observe(p, psi, q_meas)
+            if hold_steps and p is None and ob.steps_unseen >= hold_steps:
+                filt["a"] = np.zeros(2)
+                return ob.q_cmd.copy()
+            filt["a"] = RL_ACTION_EMA * filt["a"] + (1.0 - RL_ACTION_EMA) * pol.act(obs)
+            return ob.apply(filt["a"])
+
+        return TICKS_PER_CONTROL, step
     if name == "ik":
-        vs = sc.VisualServo(**(ik_kwargs or {}))
+        kw = dict(ik_kwargs or {})
+        kw.setdefault("mount", MOUNT)
+        vs = sc.VisualServo(**kw)
         vs.reset(q0)
+        dt = IK_TICKS * TICK_DT
 
-        def step(meas, q_meas, tick):
+        def step(meas, q_meas):
             if meas is None:
-                return vs.step(None, q_meas, dt=TICK_DT)[0]
-            return vs.step(meas[0], q_meas, meas[2], dt=TICK_DT)[0]
+                return vs.step(None, q_meas, dt=dt)[0]
+            return vs.step(meas[0], q_meas, meas[2], dt=dt)[0]
 
-        return step
+        return IK_TICKS, step
     hold = np.array(q0, dtype=float)
-    return lambda meas, q_meas, tick: hold.copy()
+    return TICKS_PER_CONTROL, lambda meas, q_meas: hold.copy()
 
 
-def run_episode(model_path, controller, scenario, seed, args, viewer=None, md=None):
+class Recorder:
+    def __init__(self, m, path, width=640, height=480):
+        import subprocess
+
+        self.renderer = mujoco.Renderer(m, height, width)
+        self.cam = mujoco.MjvCamera()
+        self.cam.lookat[:] = (0.1, 0.0, 0.15)
+        self.cam.distance = 1.0
+        self.cam.azimuth = -135
+        self.cam.elevation = -35
+        self.w, self.h = width, height
+        self.proc = subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{2 * width}x{height}",
+             "-r", str(round(1.0 / TICK_DT)), "-i", "-", "-pix_fmt", "yuv420p", "-vcodec", "libx264", path],
+            stdin=subprocess.PIPE)
+
+    def frame(self, d):
+        self.renderer.update_scene(d, camera=self.cam)
+        left = self.renderer.render().copy()
+        self.renderer.update_scene(d, camera="color")
+        right = self.renderer.render()
+        self.proc.stdin.write(np.concatenate((left, right), axis=1).tobytes())
+
+    def close(self):
+        self.proc.stdin.close()
+        self.proc.wait()
+        self.renderer.close()
+
+
+def run_episode(model_path, controller, scenario, seed, args, viewer=None, md=None, recorder=None):
     m, d = md if md is not None else (mujoco.MjModel.from_xml_path(model_path), None)
     d = d if d is not None else mujoco.MjData(m)
     rng = np.random.default_rng(seed)
@@ -256,14 +334,15 @@ def run_episode(model_path, controller, scenario, seed, args, viewer=None, md=No
     path = MarkerPath(scenario, d.site_xpos[site].copy(), d.site_xmat[site].reshape(3, 3).copy(), rng)
     act = Actuator(rng, args.ideal_actuator, not args.no_stiction)
     act.reset(START_Q)
-    sens = Sensor(rng, not args.no_noise, 0 if args.no_noise else TICKS_PER_CONTROL)
+    sens = Sensor(rng, not args.no_noise)
+    reporter = StateReporter(rng, not args.no_noise, START_Q)
     ik_kwargs = json.loads(args.ik_args) if args.ik_args else {}
-    ctrl = make_controller(controller, args.policy, START_Q, ik_kwargs)
+    period, ctrl = make_controller(controller, args.policy, START_Q, ik_kwargs)
     n_sub = int(round(TICK_DT / m.opt.timestep))
     ticks = int(round(args.duration / TICK_DT))
     log = {k: [] for k in ("t", "vis", "e_theta", "e_d", "e_psi", "q1", "q2", "q1_cmd", "q2_cmd", "marker_dist")}
-    q_cmd = START_Q.copy()
-    q_meas = START_Q.copy()
+    pending = []
+    fresh = None
     for k in range(ticks):
         t0 = time.time()
         t = k * TICK_DT
@@ -277,18 +356,20 @@ def run_episode(model_path, controller, scenario, seed, args, viewer=None, md=No
         r_true = cr.T @ mr
         vis = visible(p_true, r_true)
         meas = sens.measure(p_true, r_true, vis)
-        control_tick = k % TICKS_PER_CONTROL == 0
-        if control_tick:
-            q_meas = d.qpos[:2].copy()
-            if not args.no_noise:
-                q_meas = np.round((q_meas + rng.normal(0, 0.001, 2)) / (2 * math.pi / 16384)) * (2 * math.pi / 16384)
-        q_cmd = ctrl(meas, q_meas, k)
-        if control_tick:
-            act.command(q_cmd)
-        for _ in range(n_sub):
-            d.ctrl[:] = act.physics(m.opt.timestep)
-            mujoco.mj_step(m, d)
-        if control_tick:
+        if meas is not None:
+            pending.append((t + sens.latency, meas))
+        while pending and pending[0][0] <= t + 1e-9:
+            fresh = pending.pop(0)[1]
+        reporter.poll(t)
+        if k % period == 0:
+            act.command(ctrl(fresh, reporter.value.copy()), t)
+            fresh = None
+        for i in range(n_sub):
+            d.qpos[:2] = act.physics(m.opt.timestep, t + i * m.opt.timestep)
+        d.qvel[:] = 0.0
+        mujoco.mj_kinematics(m, d)
+        reporter.record(t + TICK_DT, d.qpos[:2])
+        if k % TICKS_PER_CONTROL == 0:
             n = r_true[:, 2]
             log["t"].append(t)
             log["vis"].append(float(vis))
@@ -300,6 +381,8 @@ def run_episode(model_path, controller, scenario, seed, args, viewer=None, md=No
             log["marker_dist"].append(float(np.linalg.norm(p_true)))
             log["q1_cmd"].append(float(act.applied[0]))
             log["q2_cmd"].append(float(act.applied[1]))
+        if recorder is not None:
+            recorder.frame(d)
         if viewer is not None:
             viewer.sync()
             if not viewer.is_running():
@@ -331,7 +414,7 @@ def summarize(log):
         "mean_abs_dq_cmd": float(dq.mean()),
         "max_abs_dq_cmd": float(dq.max()),
         "q_travel_rad": float(np.abs(np.diff(np.stack((log["q1"], log["q2"])), axis=1)).sum()),
-        "limit_frac": float(((np.abs(log["q1"]) > 0.98 * sc.Q_MAX[0]) | (np.abs(log["q2"]) > 0.98 * sc.Q_MAX[1])).mean()),
+        "limit_frac": float(((np.stack((log["q1"], log["q2"]), 1) < Q_MIN + 0.05) | (np.stack((log["q1"], log["q2"]), 1) > Q_MAX - 0.05)).any(1).mean()),
         "mean_abs_ddq_cmd": float(np.abs(np.diff(dq)).mean()),
     }
 
@@ -350,6 +433,7 @@ def main():
     p.add_argument("--no_stiction", action="store_true")
     p.add_argument("--out", type=str, default=None)
     p.add_argument("--ik_args", type=str, default=None)
+    p.add_argument("--record", type=str, default=None)
     args = p.parse_args()
     controllers = args.controllers.split(",")
     if "rl" in controllers and not args.policy:
@@ -358,6 +442,19 @@ def main():
 
     if args.viewer:
         run_viewer(args, controllers, scenarios)
+        return
+    if args.record:
+        os.makedirs(args.record, exist_ok=True)
+        for c in controllers:
+            for s in scenarios:
+                m = mujoco.MjModel.from_xml_path(args.model)
+                d = mujoco.MjData(m)
+                path = os.path.join(args.record, f"{s}_{c}.mp4")
+                rec = Recorder(m, path)
+                log = run_episode(args.model, c, s, 0, args, md=(m, d), recorder=rec)
+                rec.close()
+                summ = summarize(log)
+                print(f"VIDEO {path}  |eθ| {summ['abs_e_theta_deg']:.2f} deg  |ed| {summ['abs_e_d_mm']:.1f} mm  visible {summ['visible_frac']:.2f}")
         return
 
     res = {"args": vars(args), "results": {}}

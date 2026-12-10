@@ -37,6 +37,7 @@ class ArucoDetectorNode_Realsense(Node):
         camera = str(self.declare_parameter('camera', 'ir').value)
         if camera not in TOPICS:
             raise ValueError(f"camera must be 'ir' or 'color', not {camera!r}")
+        self.camera = camera
         image_topic, info_topic = TOPICS[camera]
 
         # Subscriber
@@ -69,7 +70,12 @@ class ArucoDetectorNode_Realsense(Node):
         gray = self.bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
         publish_image = self.image_pub.get_subscription_count() > 0
         show = publish_image or self.view
-        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR) if show else None
+        if not show:
+            frame = None
+        elif self.camera == 'color':
+            frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        else:
+            frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
         stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
         # 아루코 마커 검출

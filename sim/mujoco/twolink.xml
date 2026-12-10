@@ -22,15 +22,15 @@
       <geom type="mesh" mesh="base" material="grey"/>
       <body name="link1" pos="0 0 0.128">
         <inertial pos="-0.0715 0 0.03" mass="0.5" diaginertia="0.00027075 0.00180204 0.00180204"/>
-        <joint name="joint1" type="hinge" axis="0 0 1" range="-3.0 3.0" limited="true" damping="0.01"/>
+        <joint name="joint1" type="hinge" axis="0 0 1" range="-6.0 4.3" limited="true" damping="0.01"/>
         <geom type="mesh" mesh="link1" material="grey"/>
         <body name="link2" pos="0.143 0 0.052">
           <inertial pos="-0.051 0 0.003" mass="0.2" diaginertia="3.9e-05 0.0003756 0.0004134"/>
           <joint name="joint2" type="hinge" axis="0 0 1" range="-3.0 3.0" limited="true" damping="0.01"/>
           <geom type="mesh" mesh="link2" material="grey"/>
-          <geom name="d435" type="box" size="0.012525 0.045 0.0125" pos="0.100525 0 0.0285" material="dark"/>
-          <site name="color_optical" pos="0.10853 0.03233 0.02864" quat="0.503466 -0.498774 0.500723 -0.497013" size="0.004" rgba="0 1 0 1"/>
-          <camera name="color" pos="0.10853 0.03233 0.02864" xyaxes="0.00450823 -0.999955 -0.0083999 -0.000962155 -0.00840432 0.999964" fovy="43.6014"/>
+          <geom name="d435" type="box" size="0.012525 0.045 0.0125" pos="0.102187 -7.53315e-05 0.0285" material="dark"/>
+          <site name="color_optical" pos="0.11025 0.0175 0.0285" quat="0.502307 -0.502307 0.497682 -0.497682" size="0.004" rgba="0 1 0 1"/>
+          <camera name="color" pos="0.11025 0.0175 0.0285" xyaxes="0.00924987 -0.999957 0 -6.12297e-17 -5.66391e-19 1" fovy="58.3126"/>
         </body>
       </body>
     </body>
@@ -41,7 +41,7 @@
     </body>
   </worldbody>
   <actuator>
-    <position name="joint1" joint="joint1" kp="4.0" kv="0.4" ctrlrange="-3.0 3.0" ctrllimited="true"/>
+    <position name="joint1" joint="joint1" kp="4.0" kv="0.4" ctrlrange="-6.0 4.3" ctrllimited="true"/>
     <position name="joint2" joint="joint2" kp="1.0" kv="0.08" ctrlrange="-3.0 3.0" ctrllimited="true"/>
   </actuator>
 </mujoco>

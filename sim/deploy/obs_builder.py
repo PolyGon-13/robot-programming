@@ -16,7 +16,8 @@ def e_psi_from_quat(quat_xyzw):
 
 
 class ObservationBuilder:
-    def __init__(self, q0, d_goal=D_GOAL, q_min=Q_MIN, q_max=Q_MAX, max_dq=MAX_DQ):
+    def __init__(self, q0, d_goal=D_GOAL, q_min=Q_MIN, q_max=Q_MAX, max_dq=MAX_DQ, history=1):
+        self.history = history
         self.d_goal = d_goal
         self.q_min = np.asarray(q_min, dtype=float)
         self.q_max = np.asarray(q_max, dtype=float)
@@ -27,6 +28,7 @@ class ObservationBuilder:
         self.q_cmd = np.clip(np.asarray(q0, dtype=float), self.q_min, self.q_max)
         self.last_seen = np.zeros(4)
         self.steps_unseen = 0
+        self.hist = None
 
     def observe(self, p_cam, e_psi, q_meas):
         seen = p_cam is not None
@@ -35,12 +37,14 @@ class ObservationBuilder:
             self.steps_unseen = 0
         else:
             self.steps_unseen += 1
-        return np.concatenate((
+        obs = np.concatenate((
             self.last_seen[0:2],
             [self.last_seen[2] - self.d_goal, self.last_seen[3], 1.0 if seen else 0.0, min(self.steps_unseen / 10.0, 1.0)],
             np.asarray(q_meas, dtype=float),
             self.q_cmd,
         ))
+        self.hist = [obs] * self.history if self.hist is None else [obs] + self.hist[:-1]
+        return np.concatenate(self.hist)
 
     def apply(self, action):
         a = np.clip(np.asarray(action, dtype=float), -1.0, 1.0)
