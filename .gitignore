@@ -9,3 +9,6 @@ __pycache__/
 .idea/
 *.swp
 *~
+data/
+.venv-rerun/
+.venv-sim/
