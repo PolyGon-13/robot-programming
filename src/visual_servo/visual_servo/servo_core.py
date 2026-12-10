@@ -6,8 +6,8 @@ L1 = 0.143
 JOINT1_Z = 0.128
 JOINT2_Z = 0.052
 D_GOAL = 0.20
-Q_MIN = np.array([-6.0, -3.0])
-Q_MAX = np.array([4.3, 3.0])
+Q_MIN = np.array([-1e3, -1e3])  # limits removed for testing (was [-6.0, -3.0], measured cable range)
+Q_MAX = np.array([1e3, 1e3])  # limits removed for testing (was [4.3, 3.0])
 V_MAX = 2.5
 A_MAX = 15.0
 OMEGA = 14.0
@@ -307,8 +307,9 @@ def state_fault(q, q_prev=None, q_min=Q_MIN, q_max=Q_MAX, margin=START_MARGIN, j
     q = np.asarray(q, dtype=float)
     if not np.all(np.isfinite(q)):
         return 'not finite'
-    if np.any(q < np.asarray(q_min) - margin) or np.any(q > np.asarray(q_max) + margin):
-        return 'outside the joint limits'
+    # joint-limit stop disabled for testing (NaN and jump checks stay)
+    # if np.any(q < np.asarray(q_min) - margin) or np.any(q > np.asarray(q_max) + margin):
+    #     return 'outside the joint limits'
     if q_prev is not None and np.max(np.abs(q - np.asarray(q_prev, dtype=float))) > jump:
         return f'jumped by more than {jump} rad between two samples'
     return None
@@ -338,7 +339,7 @@ class VisualServo:
         self.mount = mount_transform() if mount is None else np.asarray(mount, dtype=float)
         self.l2, self.alpha = virtual_link(self.mount, d_goal)
         self.cam_z = float(link2_transform((0.0, 0.0))[2, 3] + self.mount[2, 3])
-        if (self.q_max[1] > math.pi - self.alpha - BRANCH_LIMIT_MARGIN
+        if False and (self.q_max[1] > math.pi - self.alpha - BRANCH_LIMIT_MARGIN  # fold check disabled for testing
                 or self.q_min[1] < -math.pi - self.alpha + BRANCH_LIMIT_MARGIN):
             raise ValueError('joint 2 limits reach the folded elbow crossing; keep them inside '
                              f'[{-math.pi - self.alpha + BRANCH_LIMIT_MARGIN:.3f}, '

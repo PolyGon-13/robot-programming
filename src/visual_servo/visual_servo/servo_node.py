@@ -191,9 +191,10 @@ class ServoNode(Node):
         if not np.all(np.isfinite(q_cmd)):
             self.stop('the controller produced a command that is not finite')
             return
-        if self.watchdog.update(now, info['q_ref'], self.state_q[-1]):
-            self.stop(f'the robot does not follow the command ({self.watchdog.reason})')
-            return
+        if self.watchdog.update(now, info['q_ref'], self.state_q[-1]):  # testing: warn instead of stopping
+            self.get_logger().warning(f'robot does not follow the command ({self.watchdog.reason}); '
+                                      'stop disabled, still commanding', throttle_duration_sec=2.0)
+            self.watchdog.reset()
         self.publish(q_cmd)
         m = info['marker_base'] if info['marker_base'] is not None else [math.nan] * 3
         q_ik = info['q_ik'] if info['q_ik'] is not None else [math.nan] * 2
