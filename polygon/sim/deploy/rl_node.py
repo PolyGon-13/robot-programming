@@ -22,7 +22,7 @@ from visual_servo import servo_core as sc
 from deploy.obs_builder import ObservationBuilder, e_psi_from_quat
 from deploy.policy_np import NumpyPolicy
 
-DEFAULT_POLICY = os.path.join(SIM_DIR, 'deploy', 'policies', 'measured_v3_policy.npz')
+DEFAULT_POLICY = os.path.join(SIM_DIR, 'deploy', 'policies', 'policy_v5.npz')
 Q_MIN = [-6.0, 0.15]
 Q_MAX = [4.3, 2.95]
 BOARD_WAIT = 1.0

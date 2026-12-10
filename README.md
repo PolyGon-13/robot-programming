@@ -63,7 +63,7 @@ python3 sim/deploy/rl_node.py
 **MuJoCo sim2sim**
 ```bash
 cd ~/robot-programming/polygon/sim/mujoco
-../../../.venv-sim/bin/python run_sim2sim.py --viewer --controllers rl --policy ../deploy/policies/measured_v3_policy.npz
+../../../.venv-sim/bin/python run_sim2sim.py --viewer --controllers rl --policy ../deploy/policies/policy_v5.npz
 ```
 
 ## Node Graph
