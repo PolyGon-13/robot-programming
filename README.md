@@ -7,7 +7,66 @@
 |:---:|:---:|
 | [![IK 데모](https://img.youtube.com/vi/Vw0776gwqNg/hqdefault.jpg)](https://youtu.be/Vw0776gwqNg) | [![RL 데모](https://img.youtube.com/vi/roy2sn9BxCY/hqdefault.jpg)](https://youtu.be/roy2sn9BxCY) |
 
-## 노드 그래프
+## How to Use
+
+**Build**
+```bash
+git clone https://github.com/PolyGon-13/robot-programming.git ~/robot-programming
+cd ~/robot-programming/polygon
+source /opt/ros/humble/setup.bash
+sudo apt install -y ros-humble-realsense2-camera
+rosdep install --from-paths src --ignore-src -r -y
+colcon build --symlink-install
+```
+
+**Venv**
+```bash
+cd ~/robot-programming
+python3 -m venv --system-site-packages .venv-rerun
+.venv-rerun/bin/pip install rerun-sdk
+python3 -m venv --system-site-packages .venv-sim
+.venv-sim/bin/pip install mujoco
+```
+
+**Setup (every terminal)**
+```bash
+cd ~/robot-programming/polygon
+source /opt/ros/humble/setup.bash
+export ROS_DOMAIN_ID=51
+source install/setup.bash
+```
+
+**IK**
+```bash
+# terminal 1: robot, camera, marker detection, home pose
+ros2 launch visual_servo bringup.launch.py
+
+# terminal 2: visual servo + Rerun
+ros2 launch visual_servo servo.launch.py
+
+# or, in one terminal with RViz
+ros2 launch visual_servo servo_viz.launch.py
+```
+
+**RL**
+```bash
+# terminal 1: robot, camera, marker detection, home pose
+ros2 launch visual_servo bringup.launch.py
+
+# terminal 2: RL policy (dry_run:=true publishes to /rl/des_value only)
+python3 sim/deploy/rl_node.py
+
+# terminal 3: Rerun
+../.venv-rerun/bin/python sim/deploy/rerun_rl.py
+```
+
+**MuJoCo sim2sim**
+```bash
+cd ~/robot-programming/polygon/sim/mujoco
+../../../.venv-sim/bin/python run_sim2sim.py --viewer --controllers rl --policy ../deploy/policies/measured_v3_policy.npz
+```
+
+## Node Graph
 
 ```mermaid
 flowchart LR
@@ -35,7 +94,7 @@ flowchart LR
     serial -. "/robot_state" .-> rerun
 ```
 
-## 과제
+## Assignment
 
 D435를 단 2자유도 로봇 팔을 이용한 ArUco 마커 비주얼 서보잉
 
@@ -43,7 +102,7 @@ D435를 단 2자유도 로봇 팔을 이용한 ArUco 마커 비주얼 서보잉
 - **목표 거리:** 카메라와 마커 사이 거리를 0.2 m로 유지
 - **평행 정렬:** 카메라가 마커를 정면에서 보도록
 
-## 구현 방식
+## IK
 
 | 단계 | 방법 |
 |---|---|
@@ -56,7 +115,7 @@ D435를 단 2자유도 로봇 팔을 이용한 ArUco 마커 비주얼 서보잉
 | 통신 | 10 → 50 Hz, 상태 즉시 전달 (관절 지연 380 → 246 ms) |
 | 시각화 | 실시간은 RViz, 기록·분석은 Rerun |
 
-### 강화학습
+## RL
 
 정책주기 : 10 Hz
 
